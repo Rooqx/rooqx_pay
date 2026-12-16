@@ -1,57 +1,41 @@
 # Rooqx Pay architecture
 
-Imports point downward. Foundation and infrastructure are the two sublayers of Layer 1.
+**Slice 0** contains the package boundaries and CI guardrails. The payment flow below is the v1 design. Each application installs its own database configuration, default project, credentials, scheduler and dashboards. Test and live are independent scopes.
 
-Each application installs Rooqx Pay independently with its own database configuration and credentials. Keep the default project and scope constraints. Both embedded and standalone dashboards share the Admin API and support the optional single-app encrypted credential vault; environment credentials remain the default. PostgreSQL outbox is the default delivery mechanism, with optional BullMQ after that path is proven. Centralized multi-project operation, dedicated QStash integration and advanced admin/vault features are deferred.
+## Four layers
 
+| Layer | Responsibilities | Boundary |
+| --- | --- | --- |
+| 4 · Interfaces | `createPay`, Hono and Node handlers, checkout HTML, admin, CLI | Authenticate and validate input. No price decisions or settlement writes here. |
+| 3 · Orchestration | Idempotency, provider calls, inbox, hook dispatcher and reconciliation | Own durable work, timeouts and retries. Pass verified observations into the domain. |
+| 2 · Domain | Customers, checkout, payments, settlement, refunds, credits, subscriptions, entitlements | Own transaction protocols, financial state and time-aware eligibility. |
+| 1 · Foundation and infrastructure | Exact money, references, errors, Zod, Kysely, vault, native fetch adapters and optional queue | Provide primitives and scoped I/O. Keep external schemas and secrets private. |
+
+Dependencies point down. Keep framework code out of layers 1–3. Expose only the settlement index to callers. Only `domain/settlement` may recognize captures, issue purchase receipts, apply purchase grants or advance paid coverage. Use the [canonical lock order](docs/rfc/RFC-001.md#f08). Supply no network capability to a transaction. Database locks end before HTTP begins.
+
+## Trace a purchase
+
+```mermaid
+flowchart TD
+  A[Server approves order] --> B[Commit attempt and claim]
+  B --> C[Provider checkout]
+  C --> D[Authenticated inbox]
+  C --> E[Return or scheduled lookup]
+  D --> F[Verify resource and ownership]
+  E --> F
+  F -->|Mismatch| G[Record review case]
+  F -->|Pending| H[Set next check]
+  H --> E
+  F -->|Verified| I[Lock and settle once]
+  I --> J[Commit receipt and grants]
+  J --> K[Dispatch persisted hook]
+  K --> L[Store claims receipt and queues delivery]
 ```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  LAYER 4: INTERFACES (Entry Points — Zero Financial Business Logic)          │
-│  • SDK Facade (createPay())  • Hono HTTP Router (next / hono / node)         │
-│  • Hosted Checkout HTML      • Admin API Middleware   • npx rqxp CLI         │
-└────────────────────────────────────┬─────────────────────────────────────────┘
-                                     ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  LAYER 3: ORCHESTRATION & TRIGGERS (Inbound Events & Self-Healing)           │
-│  • webhooks/ (raw-body HMAC + dedupe)   • reconciliation/ (Pull + Cron)      │
-│  • hooks/ (hook_deliveries outbox)      • idempotency/ (4-layer guard)       │
-└────────────────────────────────────┬─────────────────────────────────────────┘
-                                     ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  LAYER 2: FINANCIAL DOMAIN (Pure Invariants, State Machines & Locks)         │
-│  • settlement/ (THE single Protocol 1 coordinator: verify -> fulfill -> outbox)
-│  • payments/   • refunds/   • credits/ (FIFO buckets + clawback)             │
-│  • subscriptions/ (trials + immutable plans)  • entitlements/  • customers/  │
-└────────────────────────────────────┬─────────────────────────────────────────┘
-                                     ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  LAYER 1: INFRASTRUCTURE & FOUNDATION (IO, Crypto, Rails & Primitives)       │
-│  • database/ (Kysely rooqx_pay.*, BIGINT safe-int, UUIDv7, migrations)       │
-│  • vault/ (AES-256-GCM + HKDF + AAD, .env dual-key rotation)                 │
-│  • providers/ (Stripe, Paystack, Flutterwave v3 native fetch() + Zod)        │
-│  • queue/ (optional BullMQ)           • foundation/ (money, refs, errors)    │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
 
-## **The 4 Non-Negotiable Architecture Laws (Automated in CI)**
+The receipt, events, grants and outbox commit in **one** financial transaction. A distinct late charge remains visible even when no new receipt may issue. [Order fulfillment](docs/ECOMMERCE.md) is a separate transaction in the merchant application. Store effects require their own durable deduplication.
 
-1. **Strict Downward Imports Only:** Layer 1 (`foundation/` & `infra/`) **never** imports Layer 2 (`domain/`), Layer 3 (`orchestration/`), or Layer 4 (`interfaces/`). Enforced automatically on every PR via `.dependency-cruiser.cjs`.
-2. **One Settlement Funnel:** Nothing outside `domain/settlement/` may transition a payment to `succeeded` or mint checkout credits/subscriptions—guaranteeing Webhooks, Pull-on-Return, and Cron behave 100% identically.
-3. **Zero HTTP Inside DB Transactions:** `infra/providers/` is never called inside an open `db.transaction()`. All row locks obey the canonical order: `idempotency_keys -> customers -> payments -> subscriptions / credit_buckets`.
-4. **Zero Framework Leakage in Core:** Express, Next.js, NestJS, and React never appear in Layers 1–3; only thin adapters in `interfaces/http/` and `packages/dashboard/` touch host frameworks.
+## What CI can establish
 
+Dependency-cruiser and source checks guard direction, cycles, framework dependencies, settlement entry points and selected direct calls. They cannot prove transitive I/O, access control, lock order or recovery. [Real database races, provider fixtures and recovery drills](docs/verification/ACCEPTANCE.md) remain required.
 
-## End-to-end payment trace (target behavior; Slices 1–4)
-
-1. An SDK or HTTP entry point invokes checkout creation; validation happens at the boundary.
-2. Idempotency claims the request and records the resource / provider attempt before network IO.
-3. Provider routing chooses the eligible rail by currency and configured order.
-4. Outside any database transaction, a native-fetch adapter initializes hosted checkout.
-5. The customer pays on the provider-hosted page; no raw card data enters Rooqx Pay.
-6. Provider webhook, pull-on-return or cron verifies evidence and deduplicates it.
-7. Every confirmation path calls the same domain/settlement entry point.
-8. Settlement locks rows in canonical order and checks amount, currency, tenant and environment.
-9. In one transaction, settlement transitions state, fulfills credits or subscription and appends events plus hook_deliveries.
-10. After commit, the outbox dispatches developer hooks with retries; reconciliation converges uncertain outcomes.
-
-CI enforces import boundaries, cycles and framework isolation via dependency-cruiser and the source-level architecture checks. Settlement internals may only be reached through their public index; the source checks guard named settlement-write operations and direct provider/HTTP calls in transaction callbacks. Static analysis cannot prove arbitrary indirect network calls, state writes or lock ordering; real-Postgres concurrency and invariant tests are mandatory in Slice 1. No financial behavior is implemented in Slice 0.
+See [ADR-001](docs/adr/ADR-001.md) for topology, [PRD](docs/PRD.md) for the public surface and [the roadmap](docs/ROADMAP.md) for implementation order.

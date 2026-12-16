@@ -1,75 +1,32 @@
 # Rooqx Pay documentation
 
-The source of truth for Rooqx Pay v1.0: product intent, accepted architecture, technical specifications, delivery order and verification evidence.
+**16 December 2026 · v1 design revision.** The [repository](../README.md) is at Slice 0. This specification incorporates the audit decisions and defines implementation tests. Payment processing, migrations and dashboard actions remain pending.
 
-## Start here
+## Where to start
 
-| Document | Purpose |
+| Task | Read |
 | --- | --- |
-| [Product Requirements Document (PRD)](PRD.md) | What we are building, for whom, and the boundaries of v1.0. |
-| [Architecture overview](../ARCHITECTURE.md) | One-page system map, import rules and end-to-end payment trace. |
-| [ADR-001 — Architecture reset and execution plan](adr/ADR-001.md) | Accepted monorepo topology, architecture decisions and Slice 0–4 execution order. |
-| [Delivery roadmap](ROADMAP.md) | Implementation sequence, hard exit gates and explicitly deferred post-v1 scope. |
-| [Slice 0 verification report](verification/SLICE-0-VERIFICATION.md) | Secret scanning, archive provenance and scaffold verification results. |
+| Understand the five SDK namespaces and product boundaries | [Product requirements](PRD.md) |
+| Sell a physical or digital product | [Store integration, example amounts and receipt handling](ECOMMERCE.md) |
+| Understand module boundaries and trade-offs | [Architecture](../ARCHITECTURE.md) and [ADR-001](adr/ADR-001.md) |
+| Plan an implementation slice | [Roadmap and exit gates](ROADMAP.md) |
+| Operate or release a deployment | [Operations](OPERATIONS.md) and [privacy and market review](PRIVACY.md) |
+| Trace an audit item | [33 findings and 270 engineering controls](verification/CONTROLS.md), [57 provider checks](verification/PROVIDERS.md) and [32 scenarios](verification/ACCEPTANCE.md) |
+| Inspect current scaffold evidence | [Slice 0 verification](verification/SLICE-0-VERIFICATION.md) |
 
-Read the PRD for the product context, then ADR-001 for the accepted technical direction. The ADR's execution plan supersedes the PRD's earlier delivery sequence. Use the relevant RFC below when implementing a slice; do not begin the next slice before its predecessor's exit gate passes.
+## Technical contracts
 
-## Approved v1 scope revision (2026-12-16)
-
-The [PRD](PRD.md) and [ADR-001](adr/ADR-001.md) record independent single-application installs, both dashboard modes, the scoped optional encrypted vault, PostgreSQL outbox and optional BullMQ. QStash integration, centralized multi-project operation and advanced admin/vault features are deferred. Reconciliation uses `RQXP_CRON_SECRET`.
-
-The original imported specification versions are preserved in [the pre-revision commit](https://github.com/Rooqx/rooqx_pay/tree/e47a95cc58c9fc2f1a4ce3e7d1b6c138ff75ff2d/docs). Slice 0 verification checksums refer to those original exports. The scope revision does not resolve the separate engineering audit findings.
-
-## Technical specifications (RFCs)
-
-| RFC | Scope |
+| Specification | Primary responsibility |
 | --- | --- |
-| [RFC-001](rfc/RFC-001.md) | Core data model, Secret Vault, locking and credit ledger. |
-| [RFC-002](rfc/RFC-002.md) | Webhooks, raw-body signature verification and developer hooks. |
-| [RFC-003](rfc/RFC-003.md) | Multi-layer idempotency and crash recovery. |
-| [RFC-004](rfc/RFC-004.md) | Pull-on-return and serverless reconciliation. |
-| [RFC-005](rfc/RFC-005.md) | Stripe, Paystack and Flutterwave provider adapters. |
-| [RFC-006](rfc/RFC-006.md) | Hosted checkout, fail-closed admin dashboard, CLI and AI agent skill. |
+| [RFC-001](rfc/RFC-001.md) | Relational model, settlement, access, credit lots, roles, credentials and migration design. |
+| [RFC-002](rfc/RFC-002.md) | Authenticated intake, durable processing and recoverable developer hooks. |
+| [RFC-003](rfc/RFC-003.md) | Business command identity, checkout claims, refund reservations and uncertain outcomes. |
+| [RFC-004](rfc/RFC-004.md) | Browser status, scheduled recovery, fairness, deadlines and measurement. |
+| [RFC-005](rfc/RFC-005.md) | Stripe, Paystack and Flutterwave v3 capabilities, money, evidence and lost responses. |
+| [RFC-006](rfc/RFC-006.md) | Hosted checkout, both dashboards, configuration, CLI and generated guidance. |
 
-## Architecture decisions (ADRs)
+## Revision history and conventions
 
-| Decision | Status |
-| --- | --- |
-| [ADR-001 — Architecture reset, monorepo topology and execution plan](adr/ADR-001.md) | Accepted |
+The [original imported documents](https://github.com/Rooqx/rooqx_pay/tree/e47a95cc58c9fc2f1a4ce3e7d1b6c138ff75ff2d/docs) are preserved in Git history. Slice 0 checksums refer to those exports. The [audited baseline](https://github.com/Rooqx/rooqx_pay/tree/db10d5431e15696b610825a4654abf503f6988b6/docs) records the independent-installation scope revision. The current revision retains both dashboards, the optional vault, PostgreSQL delivery with optional BullMQ and `RQXP_CRON_SECRET`.
 
-## Reading order by implementation slice
-
-| Slice | Required reading |
-| --- | --- |
-| 0 — Reset and guardrails | [ADR-001](adr/ADR-001.md), [architecture overview](../ARCHITECTURE.md) |
-| 1 — Financial core, vault and idempotency | [RFC-001](rfc/RFC-001.md), [RFC-003](rfc/RFC-003.md) |
-| 2 — Provider rails, webhooks and outbox | [RFC-002](rfc/RFC-002.md), [RFC-005](rfc/RFC-005.md) |
-| 3 — Subscriptions, trials, refunds and reconciliation | [RFC-004](rfc/RFC-004.md), [RFC-005](rfc/RFC-005.md) |
-| 4 — Checkout, dashboard, CLI and skill | [RFC-006](rfc/RFC-006.md) |
-
-The [roadmap](ROADMAP.md) defines the exact scope and exit gate for each slice.
-
-## Directory conventions
-
-```text
-docs/
-├── README.md                         # Documentation index (this file)
-├── PRD.md                            # Product requirements
-├── ROADMAP.md                        # Delivery plan and exit gates
-├── adr/
-│   └── ADR-001.md                    # Accepted architecture decision
-├── rfc/
-│   ├── RFC-001.md
-│   ├── RFC-002.md
-│   ├── RFC-003.md
-│   ├── RFC-004.md
-│   ├── RFC-005.md
-│   └── RFC-006.md
-└── verification/
-    └── SLICE-0-VERIFICATION.md        # Exit-gate evidence
-```
-
-- Preserve the original imported PRD, RFCs and ADRs in Git history; substantive changes require an explicit revision or superseding decision.
-- Assign new RFCs and ADRs the next unused zero-padded identifier in their respective directories. Record status, context, decisions, constraints and relevant links in the document itself.
-- Keep the roadmap aligned with accepted architecture decisions, and record exit-gate results in `verification/`. Use relative links for repository-local documents.
-- If specifications conflict, document the discrepancy and seek an accepted decision rather than silently changing a financial invariant.
+Keep the PRD authoritative for product behavior, ADR-001 for architecture, the roadmap for sequencing and the owning RFC for each detailed protocol. Resolve contradictions with an explicit revision or superseding decision before implementing the disputed invariant. Use the next unused zero-padded identifier for new RFCs and ADRs, include status, context and rationale, and link related documents using relative paths. Keep gate reports in `verification/` separate from proposed tests.
