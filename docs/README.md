@@ -14,6 +14,12 @@ The source of truth for Rooqx Pay v1.0: product intent, accepted architecture, t
 
 Read the PRD for the product context, then ADR-001 for the accepted technical direction. The ADR's execution plan supersedes the PRD's earlier delivery sequence. Use the relevant RFC below when implementing a slice; do not begin the next slice before its predecessor's exit gate passes.
 
+## Approved v1 scope revision (2026-12-16)
+
+The [PRD](PRD.md) and [ADR-001](adr/ADR-001.md) record independent single-application installs, both dashboard modes, the scoped optional encrypted vault, PostgreSQL outbox and optional BullMQ. QStash integration, centralized multi-project operation and advanced admin/vault features are deferred. Reconciliation uses `RQXP_CRON_SECRET`.
+
+The original imported specification versions are preserved in [the pre-revision commit](https://github.com/Rooqx/rooqx_pay/tree/e47a95cc58c9fc2f1a4ce3e7d1b6c138ff75ff2d/docs). Slice 0 verification checksums refer to those original exports. The scope revision does not resolve the separate engineering audit findings.
+
 ## Technical specifications (RFCs)
 
 | RFC | Scope |
@@ -63,7 +69,7 @@ docs/
     └── SLICE-0-VERIFICATION.md        # Exit-gate evidence
 ```
 
-- Preserve the original imported PRD, RFCs and ADRs; substantive changes require an explicit revision or superseding decision.
+- Preserve the original imported PRD, RFCs and ADRs in Git history; substantive changes require an explicit revision or superseding decision.
 - Assign new RFCs and ADRs the next unused zero-padded identifier in their respective directories. Record status, context, decisions, constraints and relevant links in the document itself.
 - Keep the roadmap aligned with accepted architecture decisions, and record exit-gate results in `verification/`. Use relative links for repository-local documents.
 - If specifications conflict, document the discrepancy and seek an accepted decision rather than silently changing a financial invariant.

@@ -2,6 +2,8 @@
 
 Imports point downward. Foundation and infrastructure are the two sublayers of Layer 1.
 
+Each application installs Rooqx Pay independently with its own database configuration and credentials. Keep the default project and scope constraints. Both embedded and standalone dashboards share the Admin API and support the optional single-app encrypted credential vault; environment credentials remain the default. PostgreSQL outbox is the default delivery mechanism, with optional BullMQ after that path is proven. Centralized multi-project operation, dedicated QStash integration and advanced admin/vault features are deferred.
+
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │  LAYER 4: INTERFACES (Entry Points — Zero Financial Business Logic)          │
@@ -27,7 +29,7 @@ Imports point downward. Foundation and infrastructure are the two sublayers of L
 │  • database/ (Kysely rooqx_pay.*, BIGINT safe-int, UUIDv7, migrations)       │
 │  • vault/ (AES-256-GCM + HKDF + AAD, .env dual-key rotation)                 │
 │  • providers/ (Stripe, Paystack, Flutterwave v3 native fetch() + Zod)        │
-│  • queue/ (optional BullMQ / QStash)  • foundation/ (money, refs, errors)    │
+│  • queue/ (optional BullMQ)           • foundation/ (money, refs, errors)    │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
