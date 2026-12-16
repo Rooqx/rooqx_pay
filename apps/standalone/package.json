@@ -1,0 +1,21 @@
+{
+  "name": "@rooqx-pay/standalone",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsup src/index.ts --format esm --target node22 --clean",
+    "lint": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@rooqx-pay/core": "workspace:*",
+    "@rooqx-pay/dashboard": "workspace:*",
+    "@hono/node-server": "^1.19.0",
+    "hono": "^4.10.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.20.0"
+  }
+}

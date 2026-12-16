@@ -1,8 +1,12 @@
 node_modules/
 dist/
+.next/
+.turbo/
 coverage/
+*.tsbuildinfo
 .env
 .env.*
 !.env.example
 *.log
-.pnpm-store/
+.DS_Store
+apps/playground/next-env.d.ts

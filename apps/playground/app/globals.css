@@ -1,0 +1,6 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: #f8fafb; color: #122735; }
+main { max-width: 640px; margin: 12vh auto; padding: 40px; background: white; border: 1px solid #d9e1e7; border-radius: 18px; }
+.label { color: #256c64; font-weight: 700; }
+h1 { letter-spacing: -.04em; font-size: clamp(2rem, 6vw, 3rem); }
+p { line-height: 1.6; }

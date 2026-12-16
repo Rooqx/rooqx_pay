@@ -1,0 +1,120 @@
+{
+  "name": "@rooqx-pay/core",
+  "version": "0.0.0",
+  "description": "Rooqx Pay core \u2014 Slice 0 scaffold",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./types": {
+      "import": {
+        "types": "./dist/types.d.ts",
+        "default": "./dist/types.js"
+      },
+      "require": {
+        "types": "./dist/types.d.cts",
+        "default": "./dist/types.cjs"
+      }
+    },
+    "./stripe": {
+      "import": {
+        "types": "./dist/stripe.d.ts",
+        "default": "./dist/stripe.js"
+      },
+      "require": {
+        "types": "./dist/stripe.d.cts",
+        "default": "./dist/stripe.cjs"
+      }
+    },
+    "./paystack": {
+      "import": {
+        "types": "./dist/paystack.d.ts",
+        "default": "./dist/paystack.js"
+      },
+      "require": {
+        "types": "./dist/paystack.d.cts",
+        "default": "./dist/paystack.cjs"
+      }
+    },
+    "./flutterwave": {
+      "import": {
+        "types": "./dist/flutterwave.d.ts",
+        "default": "./dist/flutterwave.js"
+      },
+      "require": {
+        "types": "./dist/flutterwave.d.cts",
+        "default": "./dist/flutterwave.cjs"
+      }
+    },
+    "./queue/bullmq": {
+      "import": {
+        "types": "./dist/queue/bullmq.d.ts",
+        "default": "./dist/queue/bullmq.js"
+      },
+      "require": {
+        "types": "./dist/queue/bullmq.d.cts",
+        "default": "./dist/queue/bullmq.cjs"
+      }
+    },
+    "./queue/qstash": {
+      "import": {
+        "types": "./dist/queue/qstash.d.ts",
+        "default": "./dist/queue/qstash.js"
+      },
+      "require": {
+        "types": "./dist/queue/qstash.d.cts",
+        "default": "./dist/queue/qstash.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "lint": "tsc --noEmit",
+    "test:integration": "vitest run --config vitest.config.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rooqx/rooqx_pay.git",
+    "directory": "packages/core"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "bullmq": "^5.0.0",
+    "@upstash/qstash": "^2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "bullmq": {
+      "optional": true
+    },
+    "@upstash/qstash": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@testcontainers/postgresql": "12.2.3",
+    "@types/pg": "^8.15.0",
+    "pg": "^8.16.0",
+    "vitest": "^3.2.0"
+  }
+}

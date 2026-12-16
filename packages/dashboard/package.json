@@ -1,0 +1,54 @@
+{
+  "name": "@rooqx-pay/dashboard",
+  "version": "0.0.0",
+  "description": "Rooqx Pay dashboard \u2014 Slice 0 scaffold",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./standalone": {
+      "import": {
+        "types": "./dist/standalone/index.d.ts",
+        "default": "./dist/standalone/index.js"
+      },
+      "require": {
+        "types": "./dist/standalone/index.d.cts",
+        "default": "./dist/standalone/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup && tsup --config tsup.standalone.config.ts",
+    "lint": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Rooqx/rooqx_pay.git",
+    "directory": "packages/dashboard"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@rooqx-pay/core": "workspace:*"
+  }
+}

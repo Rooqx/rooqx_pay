@@ -1,1 +1,0 @@
-ROOQX PAY is a payment service for rooqx app and webapp, it may also provide an sdk which developers can use to integrate with their app. The ROOQX PAY SERCIVE is powered by paystack for mvp, because mvp focuses on africa but may include flutterwave later so collect payment from any where in the wold

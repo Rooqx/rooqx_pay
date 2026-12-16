@@ -1,0 +1,7 @@
+# Gitleaks 8.24.3: reviewed synthetic legacy unit-test fixtures only.
+# Real credentials are never allowed.
+bcb1075f463985597211b85212e2b22d9aa6dd28:test/encryption.service.spec.ts:generic-api-key:15
+bcb1075f463985597211b85212e2b22d9aa6dd28:test/encryption.service.spec.ts:generic-api-key:26
+0f3a8d20b63b71ee8f7cbedf91dd76d5eabb3836:test/paystack.provider.spec.ts:stripe-access-token:15
+0f3a8d20b63b71ee8f7cbedf91dd76d5eabb3836:test/paystack.provider.spec.ts:stripe-access-token:66
+1f9590bdeadd9bd813d864ea24dc21fa73a96d84:test/validate-environment.spec.ts:generic-api-key:39

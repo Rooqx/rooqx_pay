@@ -1,0 +1,23 @@
+{
+  "name": "@rooqx-pay/playground",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "next build",
+    "lint": "tsc --noEmit",
+    "dev": "next dev --hostname 127.0.0.1",
+    "start": "next start --hostname 127.0.0.1"
+  },
+  "dependencies": {
+    "@rooqx-pay/core": "workspace:*",
+    "@rooqx-pay/dashboard": "workspace:*",
+    "next": "15.5.31",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0"
+  }
+}
