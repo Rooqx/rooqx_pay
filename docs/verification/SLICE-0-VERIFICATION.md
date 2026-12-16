@@ -34,19 +34,27 @@ Node 24.24.0, pnpm 11.25.0.
 
 Static import/AST checks are guardrails, not a proof of transaction safety or canonical lock order. Those invariants must be exercised on real Postgres in Slice 1. No financial logic, migration, provider call, real vault, or payment UI is implemented.
 
-## Remote status at handoff
+## Remote publication checkpoint
 
-The GitHub connector rejected the archive branch create operation with 403 ("Resource not accessible by integration"). Terminal push authentication was also unavailable; GitHub browser was signed out. The remote repository was left untouched. The local archive and annotated tag are preserved in the full-history Git bundle; publish archive refs first before a normal fast-forward push of main. Do not force-push. Git branch/tag protection rules must be configured separately by the repository owner for server-enforced immutability.
+The original push attempt was rejected by the GitHub integration (403). After repository access was granted, the archive branch and annotated tag were published to GitHub. Both were independently verified **before** moving remote main:
+
+- `refs/heads/archive/nestjs-v0` → `abdd117ccab7c93002a82a81b6266f373671fff2`
+- `refs/tags/archive/nestjs-v0-snapshot` (annotated tag object) → `f7c41ace3c44f73d63a08d34db096a3eb3f3d5aa`
+- `refs/tags/archive/nestjs-v0-snapshot^{}` (peeled commit) → `abdd117ccab7c93002a82a81b6266f373671fff2`
+
+Remote main still pointed to the original legacy commit at that verification checkpoint. The documented history remains a normal descendant of that commit. No history rewrite or force-push is permitted. Server-enforced branch and tag protection remains a separate repository-owner setting.
+
+The subsequent documentation-only reorganization preserved the eight source files byte-for-byte and updated their navigation links. The complete mandatory build, lint, architecture, publint and ATTW gates passed again.
 
 ## Source export checksums
 
 ```text
 0ce769fdc3d459decc1bcd2a238354fa1b4490547904ae1e468bd38bd8b1107c  docs/PRD.md
-1981ae22614153fe11a0cb5b5a731587709a6c03c7b931c7b6c6a2488ebffe2a  docs/RFC-001.md
-05b5c736b2c5643d60b652e38810a53cc249e8925b45861aa8a603b0f83392b9  docs/RFC-002.md
-194f44b7aff9457f73428f8ca27dc6524c75cdf685b645cc9acb4841359ba92f  docs/RFC-003.md
-13fa16eebaa7580b5b05e1d0d39b3d92e6e20549be622d7049de20778e983a52  docs/RFC-004.md
-bdfde2c6662137b6872b4d6d6cb0ecd570d22cb244dd4756ad5cebbbd2d713a9  docs/RFC-005.md
-4ba153eef4a849bd928ae100414b49a05e37678267ba607798c7dc825c2d4076  docs/RFC-006.md
-2753466e6657d739be4e0bc8891810d064b42a577c20c81184a68597f4805e85  docs/ADR-001.md
+1981ae22614153fe11a0cb5b5a731587709a6c03c7b931c7b6c6a2488ebffe2a  docs/rfc/RFC-001.md
+05b5c736b2c5643d60b652e38810a53cc249e8925b45861aa8a603b0f83392b9  docs/rfc/RFC-002.md
+194f44b7aff9457f73428f8ca27dc6524c75cdf685b645cc9acb4841359ba92f  docs/rfc/RFC-003.md
+13fa16eebaa7580b5b05e1d0d39b3d92e6e20549be622d7049de20778e983a52  docs/rfc/RFC-004.md
+bdfde2c6662137b6872b4d6d6cb0ecd570d22cb244dd4756ad5cebbbd2d713a9  docs/rfc/RFC-005.md
+4ba153eef4a849bd928ae100414b49a05e37678267ba607798c7dc825c2d4076  docs/rfc/RFC-006.md
+2753466e6657d739be4e0bc8891810d064b42a577c20c81184a68597f4805e85  docs/adr/ADR-001.md
 ```

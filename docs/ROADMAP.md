@@ -1,5 +1,7 @@
 # v1.0 execution roadmap (Slice 0–4)
 
+Source of truth: [ADR-001 §7](adr/ADR-001.md). See the [documentation index](README.md) for the complete specification set.
+
 Each slice is vertically testable and enforces a hard **Exit Gate** before moving on—ensuring UI is never built atop an unproven financial ledger.
 
 | Slice | Scope & Linked Specs | Hard Exit Gate (Must Pass in CI) |
@@ -14,9 +16,9 @@ Each slice is vertically testable and enforces a hard **Exit Gate** before movin
 
 ADR-001 does not contain a separate post-v1 roadmap. The following explicitly deferred work is recorded in the linked source specifications; no dates or sequencing are implied.
 
-- Marketplace splits, seller subaccount payouts, P2P wallet transfers and custody ledgers — post-v1 plugins ([PRD §3](PRD.md), [RFC-005 §3](RFC-005.md)).
-- Hybrid credit subscriptions (recurring credit grants on subscription renewal) — post-v1 ([PRD §3](PRD.md), [RFC-001 §3](RFC-001.md)).
-- Bank-statement settlement and payout file reconciliation (CSV/MT940) — post-v1 ([RFC-004 §3](RFC-004.md)).
+- Marketplace splits, seller subaccount payouts, P2P wallet transfers and custody ledgers — post-v1 plugins ([PRD §3](PRD.md), [RFC-005 §3](rfc/RFC-005.md)).
+- Hybrid credit subscriptions (recurring credit grants on subscription renewal) — post-v1 ([PRD §3](PRD.md), [RFC-001 §3](rfc/RFC-001.md)).
+- Bank-statement settlement and payout file reconciliation (CSV/MT940) — post-v1 ([RFC-004 §3](rfc/RFC-004.md)).
 - MySQL and SQLite/Turso storage adapters — v2, behind an internal StorageAdapter contract ([PRD §3](PRD.md)).
 - Tax/VAT calculation remains provider-owned or a future integration ([PRD §3](PRD.md)).
 
