@@ -58,9 +58,9 @@ To ship a rock-solid, maintainable v1.0, the following are explicitly OUT OF SCO
 * **No Multi-ORM Schema Generation in v1:** No Prisma or Drizzle schema codegen in v1.0. Rooqx Pay owns its isolated `rooqx_pay.*` PostgreSQL schema via Kysely migrations to prevent schema tampering and ORM version breakage.  
 * **No Non-PostgreSQL Databases in v1:** MySQL and SQLite/Turso adapters are deferred to v2 (isolated behind an internal `StorageAdapter` contract).  
 * **No Custom Dunning / Self-Managed Subscription Billing Clock in v1:** Provider-native subscription engines handle card charging and retry schedules; Rooqx Pay owns normalized local state and entitlements.  
-* **No Centralized Multi-Project Operation:** Each application installs Rooqx Pay independently with its own database configuration and credentials. Retain the seeded default project and scope constraints. Centralized multi-project hosting and management are deferred. The standalone dashboard and optional single-app Docker wrapper remain in scope.  
-* **No QStash Integration in v1:** PostgreSQL outbox is the default; BullMQ remains an optional integration after the default path is proven. External HTTP schedulers remain usable.  
-* **No Advanced Admin or Vault Features:** Advanced analytics, custom reporting, administrative team management, automated key rotation, external KMS and advanced credential policies are deferred.  
+* **No Centralized Multi-Project Operation:** Each application installs Rooqx Pay independently with its own database configuration and credentials. Retain the seeded default project and scope constraints. Centralized multi-project hosting and management are deferred. The standalone dashboard and optional single-app Docker wrapper remain in scope.
+* **No QStash Integration in v1:** PostgreSQL outbox is the default; BullMQ remains an optional integration after the default path is proven. External HTTP schedulers remain usable.
+* **No Advanced Admin or Vault Features:** Advanced analytics, custom reporting, administrative team management, automated key rotation, external KMS and advanced credential policies are deferred.
 * **No Built-In Tax Calculation Engine:** Tax/VAT calculation relies on provider settings or future integrations.  
 * **No Hybrid Credit Subscriptions (Recurring Credit Grants on Renewal) in v1:** Normal recurring subscriptions (entitlement-based) and one-time credit packs are kept strictly separate in v1.0. Automatic recurring credit top-ups tied to subscription renewal cycles are deferred to post-v1.
 
@@ -83,7 +83,7 @@ To ship a rock-solid, maintainable v1.0, the following are explicitly OUT OF SCO
 
 ## **Persona D: Single-App Self-Hoster**
 
-* **Profile:** Runs one application and prefers a self-hosted billing deployment behind Docker.  
+* **Profile:** Runs one application and prefers a self-hosted billing deployment behind Docker.
 * **Journey:** Deploys the lightweight Hono standalone server wrapper around `@rooqx-pay/core` \-\> uses environment credentials or manages encrypted credentials for the default project via the Admin Dashboard. Each additional application installs its own Rooqx Pay instance.
 
 # **5\. Public Developer API & Deep Module Contract (DX Spec)**
@@ -190,7 +190,7 @@ Because the HTTP layer is built on Web Standard `Request -> Response` (Hono), mo
 ## **FR-1: Zero-Friction Setup & Hybrid Key Management (P0)**
 
 * **`.env` Default:** Automatically resolves provider credentials from standard environment variables (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `PAYSTACK_SECRET_KEY`, `FLUTTERWAVE_SECRET_KEY`, `FLUTTERWAVE_WEBHOOK_SECRET`) with strict Zod startup validation.  
-* **Optional DB-Backed BYOK Vault:** Environment credentials remain the default. The optional dashboard vault supports one installation's provider credentials only, with AES-256-GCM encryption/decryption, HKDF and AAD binding, a master key held outside the database, credential validation, strict admin authorization, test/live isolation, masked responses and log redaction, audit logs, safe replacement/revocation, historical payment/refund compatibility, and basic manual key rotation and backup/recovery. Automated rotation, external KMS, advanced credential policies and multi-project credential management are deferred.  
+* **Optional DB-Backed BYOK Vault:** Administrators can manage encrypted provider credentials for this installation from either dashboard. [RFC-001 §5](rfc/RFC-001.md) defines the vault requirements.
 * **Immutable Key Rotation:** Replacing an active provider key marks the old row `revoked` and inserts a new row with a new UUID; historical payments remain bound via `merchant_account_id` so historical verifications and refunds always use the exact credential set that authorized the original charge.  
 * **Fail-Closed Credential Verification:** Connecting new BYOK keys verifies them live against the provider API and rejects on auth, timeout, or 5xx errors.
 
@@ -243,7 +243,7 @@ Because the HTTP layer is built on Web Standard `Request -> Response` (Hono), mo
 
 * **Embeddable React Component (`@rooqx-pay/dashboard`):** Exported `<RooqxDashboard apiBaseUrl="/api/pay/admin" />` component that developers drop directly into their existing `/admin` route.  
 * **Lightweight Standalone Fallback:** Pre-built SPA served directly at `/api/pay/admin` for founders without an existing admin panel.  
-* **Core Capabilities:** Search/filter payments, inspect immutable `payment_events` timelines, view/adjust customer credit ledgers, inspect/cancel subscriptions, trigger full/partial refunds, inspect webhook delivery logs, and manage the scoped BYOK provider credentials. Expose the same essential management capabilities in embedded and standalone mode, without advanced analytics, custom reporting or team management.  
+* **Core Capabilities:** Search/filter payments, inspect immutable `payment_events` timelines, view/adjust customer credit ledgers, inspect/cancel subscriptions, trigger full/partial refunds, inspect webhook delivery logs, and manage the scoped BYOK provider credentials. Expose the same essential management capabilities in embedded and standalone mode, without advanced analytics, custom reporting or team management.
 * **Fail-Closed Security Model:**  
   1. If `admin.authorize(req)` is configured, every `/api/pay/admin/*` API request runs `authorize(req)` server-side (protecting backend routes even if someone bypasses frontend `/admin` guards).  
   2. If `ROOQX_ADMIN_SECRET` is configured, standalone login issues an `HttpOnly`, `SameSite=Strict`, `Secure` signed session cookie.  
@@ -311,7 +311,7 @@ Core financial domain patterns already implemented in `rooqx_pay-main` are prese
   * *Exit Criteria:* 100 concurrent `deduct` calls against a limited balance produce zero negative balances and exact ledger reconciliation.  
 * **Slice 3 — Subscriptions, Entitlements, Refunds & Reconciliation (v0.3):** Normalized `subscriptions` \+ `entitlements.check()`, cardless & Stripe-native subscription trials plus `extendTrial()`, `pay.refunds` (full/partial \+ webhook sync \+ `needs_attention` handling), and `POST /api/pay/cron/reconcile`.  
   * *Exit Criteria:* Full lifecycle verified across Stripe, Paystack, and Flutterwave test environments including cancellation, trial creation and trial extension, and partial refund cap enforcement.  
-* **Slice 4 — Admin Dashboard, CLI Polish & AI Skill GA (v1.0):** Embeddable `<RooqxDashboard />`, fail-closed standalone `/api/pay/admin` fallback and scoped dashboard credential vault, `npx rooqx-pay init` / `webhook-test`, official `SKILL.md`, comprehensive documentation, and security audit checklist.  
+* **Slice 4 — Admin Dashboard, CLI Polish & AI Skill GA (v1.0):** Embeddable `<RooqxDashboard />`, fail-closed standalone `/api/pay/admin` fallback and scoped dashboard credential vault, `npx rooqx-pay init` / `webhook-test`, official `SKILL.md`, comprehensive documentation, and security audit checklist.
   * *Exit Criteria:* Fresh Next.js \+ Postgres app reaches working checkout \+ credit wallet \+ secured admin panel in under 5 minutes using only the CLI and `SKILL.md`.
 
 ## **Top Risks & Mitigations**

@@ -1,6 +1,6 @@
 import { unavailable } from "../../../foundation/unavailable";
 
-/** Optional queue implementation is scheduled for Slice 2. */
+/** QStash integration is deferred until after v1. This export is a placeholder. */
 export function qstash(_options?: unknown): never {
   void _options;
   return unavailable("qstash queue");

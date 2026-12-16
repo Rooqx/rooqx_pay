@@ -39,4 +39,4 @@ pnpm test:integration # requires Docker; real PostgreSQL 16 smoke test
 
 Start with the [documentation index](docs/README.md) for the product spec, architecture decisions, RFCs, roadmap, and slice verification reports. Read the [architecture overview](ARCHITECTURE.md) and [ADR-001](docs/adr/ADR-001.md) before implementing a slice.
 
-The original specifications are preserved verbatim. The pre-reset NestJS/Drizzle prototype is preserved at `archive/nestjs-v0` and `archive/nestjs-v0-snapshot`.
+The [documentation index](docs/README.md) tracks the revised v1 specifications. The [original imported specifications](https://github.com/Rooqx/rooqx_pay/tree/e47a95cc58c9fc2f1a4ce3e7d1b6c138ff75ff2d/docs) remain available verbatim in Git history. The pre-reset NestJS/Drizzle prototype is preserved at `archive/nestjs-v0` and `archive/nestjs-v0-snapshot`.
