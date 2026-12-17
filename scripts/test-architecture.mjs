@@ -17,6 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const depcruiseBin = resolve(repoRoot, "node_modules/dependency-cruiser/bin/dependency-cruiser.mjs");
@@ -96,6 +97,10 @@ function withFixture(filesToWrite, fn) {
         "function extendTrial(): void {}",
         "function fetch(_url: string): void {}",
         "function request(_url: string): void {}",
+        "const provider = {",
+        "  getRefund(): void {},",
+        "  parseAndVerifyWebhook(raw: string): string { return raw; }",
+        "};",
         "const db = {",
         "  transaction(cb: () => void) { cb(); return { execute(fn: () => void) { fn(); } }; }",
         "};",
@@ -103,9 +108,10 @@ function withFixture(filesToWrite, fn) {
         "  verifyCredentials(); initializeCheckout(); verifyPayment();",
         "  createRefund(); getRefund(); retryRefund(); listBanks();",
         "  syncPlan(); getSubscription(); cancelSubscription(); extendTrial();",
+        "  provider['getRefund']();",
         "  fetch('https://example.invalid'); request('https://example.invalid');",
-        "  db.transaction(() => { parseAndVerifyWebhook('payload'); });",
-        "  db.transaction(() => {}).execute(() => { parseAndVerifyWebhook('payload'); });",
+        "  db.transaction(() => { parseAndVerifyWebhook('payload'); provider['parseAndVerifyWebhook']('payload'); });",
+        "  db.transaction(() => {}).execute(() => { parseAndVerifyWebhook('payload'); provider['parseAndVerifyWebhook']('payload'); });",
         "}"
       ].join("\n") + "\n",
       "packages/core/src/interfaces/ok.ts": "import express from 'express';\nimport { orchestrationReady } from '../orchestration/ok';\nexport const appReady = Boolean(express) && orchestrationReady;\n",
@@ -113,10 +119,27 @@ function withFixture(filesToWrite, fn) {
       "packages/dashboard/src/index.ts": "import type { ProviderId } from '@rooqx-pay/core/types';\nexport type DashboardProvider = ProviderId;\n",
       "node_modules/express/package.json": JSON.stringify({ name: "express", main: "index.js" }),
       "node_modules/express/index.js": "export default function express() { return {}; }\n",
+      "node_modules/synthetic-types-pkg/package.json": JSON.stringify({
+        name: "synthetic-types-pkg",
+        type: "module",
+        main: "index.js",
+        types: "index.d.ts"
+      }),
+      "node_modules/synthetic-types-pkg/index.js": "export const externalValue = 42;\n",
+      "node_modules/synthetic-types-pkg/index.d.ts": "export interface ExternalThing { ok: boolean; }\nexport declare const externalValue: number;\n",
       ...filesToWrite
     };
 
     for (const [relPath, content] of Object.entries(baselineFiles)) {
+      if (/\.[cm]?tsx?$/.test(relPath)) {
+        // Ensure fixture syntax errors never masquerade as architecture rejections.
+        const parsed = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true);
+        assert.equal(
+          parsed.parseDiagnostics.length,
+          0,
+          `Fixture syntax error in ${relPath}: ${parsed.parseDiagnostics.map((d) => d.messageText).join("; ")}`
+        );
+      }
       const fullPath = join(dir, relPath);
       mkdirSync(dirname(fullPath), { recursive: true });
       writeFileSync(fullPath, content, "utf8");
@@ -252,7 +275,9 @@ withFixture(
   }
 );
 
-// 4. Forbidden framework import in core layers 1-3 (enforced by AST check; .dependency-cruiser.cjs excludes node_modules).
+// 4. Forbidden framework import in core layers 1-3.
+// Note: .dependency-cruiser.cjs excludes node_modules/, so bare package imports (express, @rooqx-pay/*, synthetic-types-pkg)
+// are enforced by scripts/check-architecture.mjs, while dependency-cruiser enforces relative graph edges.
 withFixture(
   {
     "packages/core/src/domain/bad-framework.ts": "import express from 'express';\nexport const badExpress = express;\n"
@@ -268,7 +293,9 @@ withFixture(
   }
 );
 
-// 5. Dashboard runtime import from @rooqx-pay/core (package specifier via AST check, relative path via dependency-cruiser).
+// 5. Dashboard runtime import from @rooqx-pay/core or relative core/types paths.
+// Package specifiers and relative value imports from core/src/types are enforced by check-architecture.mjs;
+// relative runtime imports into core/src/index are enforced by both checkers.
 withFixture(
   {
     "packages/dashboard/src/bad-runtime.ts": "import { appReady } from '@rooqx-pay/core';\nexport const bad = appReady;\n"
@@ -290,6 +317,27 @@ withFixture(
   },
   (dir) => {
     assertDepCruiseViolates(dir, "dashboard-core-types-only", "dashboard relative core import");
+    assertCheckArchViolates(
+      dir,
+      "packages/dashboard/src/bad-relative-core.ts",
+      "Dashboard may import only types from @rooqx-pay/core/types.",
+      "dashboard relative core import"
+    );
+    probeCount += 1;
+  }
+);
+
+withFixture(
+  {
+    "packages/dashboard/src/value.ts": "import { runtimeMarker } from '../../core/src/types';\nexport const bad = runtimeMarker;\n"
+  },
+  (dir) => {
+    assertCheckArchViolates(
+      dir,
+      "packages/dashboard/src/value.ts",
+      "Dashboard may import only types from @rooqx-pay/core/types.",
+      "dashboard relative value import from core/src/types"
+    );
     probeCount += 1;
   }
 );
@@ -326,13 +374,49 @@ withFixture(
   }
 );
 
-// 7. Additional dependency-cruiser / AST rules: types zero deps, core independent of dashboard, core self-import.
+// 7. Additional dependency-cruiser / AST rules: types zero deps (relative + node_modules), dashboard isolation, self-import.
 withFixture(
   {
     "packages/core/src/types.ts": "import { foundationReady } from './foundation/ok';\nexport const badTypeDep = foundationReady;\n"
   },
   (dir) => {
     assertDepCruiseViolates(dir, "types-zero-dependencies", "types zero dependencies");
+    assertCheckArchViolates(
+      dir,
+      "packages/core/src/types.ts",
+      "packages/core/src/types.ts must have zero dependencies.",
+      "types relative dependency"
+    );
+    probeCount += 1;
+  }
+);
+
+withFixture(
+  {
+    "packages/core/src/types.ts": "export type { ExternalThing } from 'synthetic-types-pkg';\n"
+  },
+  (dir) => {
+    assertCheckArchViolates(
+      dir,
+      "packages/core/src/types.ts",
+      "packages/core/src/types.ts must have zero dependencies.",
+      "types re-export type from node_modules"
+    );
+    probeCount += 1;
+  }
+);
+
+withFixture(
+  {
+    "packages/core/src/types.ts": "export { externalValue } from 'synthetic-types-pkg';\n"
+  },
+  (dir) => {
+    assertCheckArchViolates(
+      dir,
+      "packages/core/src/types.ts",
+      "packages/core/src/types.ts must have zero dependencies.",
+      "types re-export value from node_modules"
+    );
     probeCount += 1;
   }
 );
@@ -399,7 +483,7 @@ for (const methodName of [...rfc005NetworkCalls, ...legacyAndGenericCalls]) {
   );
 }
 
-// Verify chained db.transaction().execute(...) form with initializeCheckout as well.
+// Verify chained db.transaction().execute(...) form and statically named element access (provider["getRefund"]()).
 withFixture(
   {
     "packages/core/src/orchestration/bad-tx-execute.ts": [
@@ -414,6 +498,44 @@ withFixture(
       "packages/core/src/orchestration/bad-tx-execute.ts",
       "Direct provider or HTTP call inside a transaction callback.",
       "db.transaction().execute(initializeCheckout)"
+    );
+    probeCount += 1;
+  }
+);
+
+withFixture(
+  {
+    "packages/core/src/orchestration/bad-tx-bracket.ts": [
+      "const provider = { getRefund(): void {} };",
+      "const db = { transaction(cb: () => void) { cb(); } };",
+      "export function badBracketTx(): void { db.transaction(() => { provider['getRefund'](); }); }"
+    ].join("\n") + "\n"
+  },
+  (dir) => {
+    assertCheckArchViolates(
+      dir,
+      "packages/core/src/orchestration/bad-tx-bracket.ts",
+      "Direct provider or HTTP call inside a transaction callback.",
+      "db.transaction(provider['getRefund']())"
+    );
+    probeCount += 1;
+  }
+);
+
+withFixture(
+  {
+    "packages/core/src/orchestration/bad-tx-execute-bracket.ts": [
+      "const provider = { getRefund(): void {} };",
+      "const db = { transaction() { return { execute(cb: () => void) { cb(); } }; } };",
+      "export function badBracketExecute(): void { db.transaction().execute(() => { provider['getRefund'](); }); }"
+    ].join("\n") + "\n"
+  },
+  (dir) => {
+    assertCheckArchViolates(
+      dir,
+      "packages/core/src/orchestration/bad-tx-execute-bracket.ts",
+      "Direct provider or HTTP call inside a transaction callback.",
+      "db.transaction().execute(provider['getRefund']())"
     );
     probeCount += 1;
   }

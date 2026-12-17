@@ -1,5 +1,10 @@
+import type { Client } from "pg";
 import { afterAll, beforeAll, expect, test } from "vitest";
-import { createDeferred, startPostgres, type PostgresHarness } from "./postgres";
+import {
+  startPostgres,
+  verifyTransactionVisibility,
+  type PostgresHarness
+} from "./postgres";
 
 let harness: PostgresHarness | undefined;
 
@@ -7,7 +12,7 @@ beforeAll(async () => {
   harness = await startPostgres();
 });
 
-// Always release clients and stop the container, even when a test fails.
+// Always release remaining sessions and stop the container, even when a test fails.
 afterAll(async () => {
   await harness?.stop();
 });
@@ -24,9 +29,12 @@ test("harness connects to real PostgreSQL 16", async () => {
 
 test("opens independent client connections with distinct backend IDs", async () => {
   if (!harness) throw new Error("PostgreSQL harness did not start");
-  const [clientA, clientB] = await Promise.all([harness.connect(), harness.connect()]);
+  let clientA: Client | undefined;
+  let clientB: Client | undefined;
 
   try {
+    clientA = await harness.connect();
+    clientB = await harness.connect();
     const [resA, resB] = await Promise.all([
       clientA.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"),
       clientB.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
@@ -40,7 +48,11 @@ test("opens independent client connections with distinct backend IDs", async () 
     expect(pidB).toBeGreaterThan(0);
     expect(pidA).not.toBe(pidB);
   } finally {
-    await Promise.allSettled([clientA.end(), clientB.end()]);
+    // Release sessions via harness.close() so stop() does not close them a second time.
+    await Promise.allSettled([
+      clientA ? harness.close(clientA) : Promise.resolve(),
+      clientB ? harness.close(clientB) : Promise.resolve()
+    ]);
   }
 });
 
@@ -58,54 +70,5 @@ test("isolates uncommitted writes across independent clients until commit", asyn
   const expectedValue = "committed-row";
   await harness.client.query("DELETE FROM harness_tx_visibility WHERE id = $1", [rowId]);
 
-  const [writer, reader] = await Promise.all([harness.connect(), harness.connect()]);
-  const inserted = createDeferred();
-  const checkedBeforeCommit = createDeferred();
-  const committed = createDeferred();
-
-  try {
-    await Promise.all([
-      (async () => {
-        try {
-          await writer.query("BEGIN");
-          await writer.query(
-            "INSERT INTO harness_tx_visibility (id, value) VALUES ($1, $2)",
-            [rowId, expectedValue]
-          );
-          inserted.resolve();
-          await checkedBeforeCommit.promise;
-          await writer.query("COMMIT");
-          committed.resolve();
-        } catch (error) {
-          await writer.query("ROLLBACK").catch(() => undefined);
-          inserted.reject(error);
-          committed.reject(error);
-          throw error;
-        }
-      })(),
-      (async () => {
-        try {
-          await inserted.promise;
-          const beforeCommit = await reader.query<{ value: string }>(
-            "SELECT value FROM harness_tx_visibility WHERE id = $1",
-            [rowId]
-          );
-          expect(beforeCommit.rows).toHaveLength(0);
-          checkedBeforeCommit.resolve();
-
-          await committed.promise;
-          const afterCommit = await reader.query<{ value: string }>(
-            "SELECT value FROM harness_tx_visibility WHERE id = $1",
-            [rowId]
-          );
-          expect(afterCommit.rows).toEqual([{ value: expectedValue }]);
-        } catch (error) {
-          checkedBeforeCommit.reject(error);
-          throw error;
-        }
-      })()
-    ]);
-  } finally {
-    await Promise.allSettled([writer.end(), reader.end()]);
-  }
+  await verifyTransactionVisibility(harness, rowId, expectedValue);
 });
