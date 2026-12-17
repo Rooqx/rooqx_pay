@@ -1,4 +1,3 @@
-import type { Client } from "pg";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import {
   startPostgres,
@@ -29,31 +28,22 @@ test("harness connects to real PostgreSQL 16", async () => {
 
 test("opens independent client connections with distinct backend IDs", async () => {
   if (!harness) throw new Error("PostgreSQL harness did not start");
-  let clientA: Client | undefined;
-  let clientB: Client | undefined;
+  // Let the harness own both short-lived sessions until afterAll stop() so any close failure surfaces to Vitest.
+  const clientA = await harness.connect();
+  const clientB = await harness.connect();
 
-  try {
-    clientA = await harness.connect();
-    clientB = await harness.connect();
-    const [resA, resB] = await Promise.all([
-      clientA.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"),
-      clientB.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
-    ]);
-    const pidA = resA.rows[0]?.pid;
-    const pidB = resB.rows[0]?.pid;
+  const [resA, resB] = await Promise.all([
+    clientA.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"),
+    clientB.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+  ]);
+  const pidA = resA.rows[0]?.pid;
+  const pidB = resB.rows[0]?.pid;
 
-    expect(typeof pidA).toBe("number");
-    expect(typeof pidB).toBe("number");
-    expect(pidA).toBeGreaterThan(0);
-    expect(pidB).toBeGreaterThan(0);
-    expect(pidA).not.toBe(pidB);
-  } finally {
-    // Release sessions via harness.close() so stop() does not close them a second time.
-    await Promise.allSettled([
-      clientA ? harness.close(clientA) : Promise.resolve(),
-      clientB ? harness.close(clientB) : Promise.resolve()
-    ]);
-  }
+  expect(typeof pidA).toBe("number");
+  expect(typeof pidB).toBe("number");
+  expect(pidA).toBeGreaterThan(0);
+  expect(pidB).toBeGreaterThan(0);
+  expect(pidA).not.toBe(pidB);
 });
 
 test("isolates uncommitted writes across independent clients until commit", async () => {

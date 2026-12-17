@@ -1,5 +1,4 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import { Client } from "pg";
+import type { Client } from "pg";
 
 /** Minimal container interface owned by a PostgresHarness instance. */
 export interface ManagedContainer {
@@ -48,7 +47,8 @@ function throwCombinedCleanupErrors(errors: unknown[], message: string): never {
 }
 
 /**
- * Acquires a PostgreSQL container and primary client with guaranteed partial-setup cleanup.
+ * Acquires a PostgreSQL container and primary client.
+ * If setup fails, attempt to release every acquired resource and report cleanup errors alongside the original failure.
  * Exposed alongside startPostgres() so lifecycle error paths stay deterministically testable.
  */
 export async function createPostgresHarness<TClient extends ManagedClient = Client>(
@@ -78,7 +78,8 @@ export async function createPostgresHarness<TClient extends ManagedClient = Clie
       const cleanupErrors: unknown[] = [];
 
       const closeResults = await Promise.allSettled(
-        clientsToClose.map((trackedClient) => trackedClient.end())
+        // Wrap in an async callback so a synchronous throw from end() becomes a rejection and never skips container.stop().
+        clientsToClose.map(async (trackedClient) => trackedClient.end())
       );
       for (const result of closeResults) {
         if (result.status === "rejected") {
@@ -161,9 +162,15 @@ export async function createPostgresHarness<TClient extends ManagedClient = Clie
  * Callers must invoke stop() in afterAll even when a test fails.
  */
 export async function startPostgres(): Promise<PostgresHarness<Client>> {
+  // Load Testcontainers and pg lazily so unit tests importing lifecycle helpers never pull in Docker/undici runtime deps.
+  const [{ PostgreSqlContainer }, { Client: PgClient }] = await Promise.all([
+    import("@testcontainers/postgresql"),
+    import("pg")
+  ]);
+
   return createPostgresHarness({
     startContainer: () => new PostgreSqlContainer("postgres:16").start(),
-    createClient: (connectionString) => new Client({ connectionString })
+    createClient: (connectionString) => new PgClient({ connectionString })
   });
 }
 
