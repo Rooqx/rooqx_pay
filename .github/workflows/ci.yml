@@ -21,4 +21,6 @@ jobs:
       - run: pnpm architecture
       - run: pnpm publint
       - run: pnpm attw
+      - run: pnpm test:unit
+      - run: pnpm test:contracts
       - run: pnpm test:integration

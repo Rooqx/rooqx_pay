@@ -24,12 +24,31 @@ const callName = (expression) => ts.isIdentifier(expression) ? expression.text :
   ts.isPropertyAccessExpression(expression) ? expression.name.text : "";
 const framework = /^(?:express|next|react|react-dom|@nestjs\/[^/]+)(?:\/|$)/;
 const protectedWrites = new Set(["markPaymentSucceeded", "mintCheckoutCredits", "mintCheckoutSubscription", "fulfillCheckout", "transitionPaymentToSucceeded"]);
-const httpCalls = new Set(["fetch", "request", "initializePayment", "verifyPayment", "createRefund", "refundPayment", "createSubscription"]);
+// Documented RFC-005 provider network calls plus legacy names.
+// Local webhook verification (parseAndVerifyWebhook) is intentionally excluded because it performs no network I/O.
+const httpCalls = new Set([
+  "fetch",
+  "request",
+  "verifyCredentials",
+  "initializeCheckout",
+  "verifyPayment",
+  "createRefund",
+  "getRefund",
+  "retryRefund",
+  "listBanks",
+  "syncPlan",
+  "getSubscription",
+  "cancelSubscription",
+  "extendTrial",
+  "initializePayment",
+  "refundPayment",
+  "createSubscription"
+]);
 for (const dir of ["packages/core/src", "packages/dashboard/src"]) {
   for (const path of files(dir)) {
     const name = relative(process.cwd(), path).split(sep).join("/");
     const source = ts.createSourceFile(name, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
-    const layer = layers.indexOf(name.slice(core.length).split("/")[0]);
+    const layer = name.startsWith(core) ? layers.indexOf(name.slice(core.length).split("/")[0]) : -1;
     const isDashboard = name.startsWith("packages/dashboard/");
     const settlement = name.startsWith(core + "domain/settlement/");
     function inspectImport(node, target, typeOnly = false) {

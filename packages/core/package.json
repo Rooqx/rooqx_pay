@@ -89,7 +89,9 @@
   "scripts": {
     "build": "tsup",
     "lint": "tsc --noEmit",
-    "test:integration": "vitest run --config vitest.config.ts"
+    "test:unit": "vitest run --config vitest.config.ts --project unit",
+    "test:contracts": "node ../../scripts/check-test-runtime.mjs contracts && vitest run --config vitest.config.ts --project contracts",
+    "test:integration": "node ../../scripts/check-test-runtime.mjs integration && vitest run --config vitest.config.ts --project integration"
   },
   "repository": {
     "type": "git",

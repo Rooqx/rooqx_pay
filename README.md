@@ -4,7 +4,9 @@ Framework-agnostic TypeScript billing engine for Stripe, Paystack and Flutterwav
 
 ## Local quickstart
 
-Prerequisites: Node.js 22.14+ (24 recommended), pnpm 11.25.0, Docker (PostgreSQL 16).
+Prerequisites: Node.js `>=22.14.0` package floor (`24` recommended via `.nvmrc`; `>=22.22.0` required for the PostgreSQL integration harness because `testcontainers@12.2.3` requires `>=22.22` and `undici@8.14.1` requires `>=22.19.0`), `pnpm@11.25.0`, Docker (PostgreSQL 16).
+
+If your global default Node is older than `22.22.0`, select Node 24 for this repository without changing your global default (`nvm use`, `fnm use`, or `N_PREFIX="$HOME/.local/n" n 24 && PATH="$HOME/.local/n/bin:$PATH"`).
 
 ```sh
 git clone https://github.com/Rooqx/rooqx_pay.git
@@ -27,11 +29,15 @@ The standalone shell can be run with `pnpm --filter @rooqx-pay/standalone start`
 ```sh
 pnpm build
 pnpm lint
-pnpm architecture
+pnpm architecture     # dependency-cruiser, AST guardrails, and architecture regression probes
 pnpm publint
 pnpm attw
-pnpm test:integration # requires Docker; real PostgreSQL 16 smoke test
+pnpm test:unit        # isolated unit tests (no Docker or credentials)
+pnpm test:contracts   # offline public-entry contract tests (requires pnpm build first)
+pnpm test:integration # requires Docker + Node >=22.22.0; real PostgreSQL 16 connectivity & multi-client visibility
 ```
+
+`pnpm test:integration` establishes real PostgreSQL 16 connectivity and multi-client transaction visibility only; financial scenarios `T01`–`T32` and `ECO-01`–`ECO-06` remain open for Slices 1–4.
 
 ## Documentation
 
