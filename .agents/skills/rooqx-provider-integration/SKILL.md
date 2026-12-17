@@ -23,13 +23,14 @@ Isolate Stripe, Paystack, and Flutterwave v3 quirks inside `packages/core/src/in
    - Restrict native `fetch` to hardcoded HTTPS origins (`api.stripe.com`, `api.paystack.co`, `api.flutterwave.com`), reject redirects and unexpected content types, enforce `10s` default / `15s` max timeout (capped by remaining job budget), and retry only reads (max 2 attempts with jitter and `Retry-After`).
 3. **Parse losslessly and convert amounts strictly per rail**:
    - Parse JSON numeric tokens losslessly before Zod validation so unsigned IDs above `2^53` stay distinct opaque strings.
-   - **Stripe**: pin outgoing `Stripe-Version` and incoming webhook endpoint version separately; encode zero-decimal `ISK`/`UGX` as `wholeUnits * 100` where required (`PRV-14S`) and reject non-divisible inverses; handle Basil item-level subscription periods (`single recurring item` in v1); treat zero-dollar paid trial invoices as trial confirmation, never revenue (`PRV-10S`).
+   - **Stripe**: pin outgoing `Stripe-Version` and incoming webhook endpoint version separately; encode zero-decimal `ISK`/`UGX` as `wholeUnits * 100` where required (`PRV-14S`) and reject non-divisible inverses; handle Basil item-level subscription periods (`single recurring item` in v1); treat a zero-dollar paid invoice only as a trigger to verify the intended subscription, customer, recurring item, plan revision, `trialing` status, and matching finite `trial_end`—neither a zero total nor `no_payment_required` proves a trial, and never create a zero-value capture or purchase receipt ([RFC-005#f14](../../../docs/rfc/RFC-005.md#f14), `PRV-10S`, `T20`).
    - **Paystack**: `NGN` in kobo (`* 100`) and whole `XOF` encoded `* 100` (`PRV-14P`); verify `Paystack-Signature` (`timestamp.rawBytes` HMAC-SHA512, `300s` tolerance) using `PAYSTACK_WEBHOOK_SECRET` and `_PREVIOUS`; allow `x-paystack-signature` only when legacy mode is explicitly configured, and never fall back to legacy if a current signature fails (`F13`); treat `invoice.payment_failed` as failed renewal without assuming auto-retry; verify `data.status` via transaction API; supply bank details transiently only for `refund.needs-attention` retry.
    - **Flutterwave v3**: convert minor units to exact major units within documented int32 limits (`NGN 100` / `KES 10` refund minima); keep fractional amounts disabled per endpoint until sandbox round-trip proves them (`PRV-14F`); require card-only plans and match individual subscriptions (never cancel a shared plan); treat `verif-hash` only as trigger for an authoritative transaction/refund/subscription API read; accept refunds only on `completed-bank-transfer`, `completed-momo`, `completed-mpgs`, `completed-offline`, `completed-preauth` (bare `completed` remains processing); enforce one unresolved automatic refund per charge.
 4. **Recover lost mutation replies safely**:
-   - Stripe: replay identical params + `idempotencyKey` only within the safe window (`<= 24h`), noting replays can return stored errors (`PRV-17S`); otherwise look up resource.
+   - Stripe: reconcile first via known resource ID or correlated evidence; permit automatic replay only within a proven safe window strictly under 24h measured from original dispatch with conservative clock and transport margin, preserving the original merchant, mode, endpoint, `idempotencyKey`, and identical parameters—reject automatic replay at or beyond 24h, near the boundary without adequate margin, or if dispatch timing is unknown, and preserve stored-error (`PRV-17S`) and unknown-outcome handling ([RFC-005#lost-responses](../../../docs/rfc/RFC-005.md#lost-responses), `T12`).
    - Paystack: verify checkout by original reference; on refund duplicate-reference `409`, call `GET /refund?reference=...` (`PRV-17P`)—never mint a new reference.
-   - Flutterwave v3: look up by ID or `tx_ref`; if inconclusive, hold reservation and open review.
+   - Flutterwave v3 Standard checkout: verify by provider transaction ID or original `tx_ref`; if unmatched, keep in review ([RFC-005#lost-responses](../../../docs/rfc/RFC-005.md#lost-responses)).
+   - Flutterwave v3 refunds: verify a known refund ID or reconcile refund records uniquely correlated to the intended operation and original charge (amount, timestamp, or original charge reference alone cannot identify a refund); if ambiguous, hold the reservation, open review, do not resend, and still require an allowlisted terminal refund status ([RFC-005#lost-responses](../../../docs/rfc/RFC-005.md#lost-responses), `T12`).
 5. **Separate offline fixtures from sandbox proof**:
    - Run recorded sanitized fixtures in offline PR CI (`packages/core/test/contracts/`).
    - Keep credentialed sandbox runs separately authorized on trusted revisions, recording sanitized request, response, webhook, and final lookup per `PRV-*` cell.
@@ -39,12 +40,14 @@ Isolate Stripe, Paystack, and Flutterwave v3 quirks inside `packages/core/src/in
 - Coercing large provider numeric IDs with `JSON.parse` before preserving raw string tokens (`T13`).
 - Falling back to `x-paystack-signature` when `Paystack-Signature` is present and invalid (`T15`).
 - Treating bare Flutterwave v3 `completed` refund status as settled, or importing v4 idempotency headers (`PRV-07F`, `PRV-15F`).
+- Granting trial access from a zero-dollar invoice or `no_payment_required` without verifying matching subscription, customer, recurring item, plan revision, `trialing` status, and finite `trial_end` (`PRV-10S`, `T20`).
 - Enabling Stripe card-first trials for Paystack/Flutterwave or fractional Flutterwave amounts without sandbox round-trip proof.
 
 ## Required evidence
 
-- Recorded contract fixture tests per rail (`T12`–`T16`, `PRV-01S`–`PRV-19F`) including currency vectors, lost-reply, signature-rotation, and incompatible-schema quarantine fixtures.
-- Dated sandbox verification record (in restricted/authorized run evidence, never plaintext secrets in repo) before marking any `PRV-*` capability supported.
+- Task-scoped offline contract fixture tests covering the assigned rail and behavior (applicable subset of `T12`–`T16` and `PRV-01S`–`PRV-19F`, including currency vectors, lost-reply, signature-rotation, and incompatible-schema quarantine fixtures) plus all mandatory task checks.
+- Record any deferred cross-rail or later-slice evidence with its owning slice or gate (never claim future tests passed and never self-waive).
+- Retain mandatory dated, separately authorized sandbox verification evidence (never plaintext secrets in the repo) before marking any `PRV-*` capability supported.
 
 ## When to pause
 

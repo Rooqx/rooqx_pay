@@ -10,10 +10,10 @@ Reusable handoff contracts for [TRACKER.md](TRACKER.md). Replace `<placeholders>
   - Exclusive write scope: `<exact file paths/globs>`.
   - Exclusions: `main` checkout, `TRACKER.md`, unowned shared contracts/manifests/lockfiles/CI, `packages/cli/skill` (outside `4G`), production secrets, push/PR/merge.
   - Skills & specs: `[AGENTS.md]`, `[<primary skills> + V]`, `[<authoritative RFC/PRD/ECOMMERCE/OPERATIONS sections>]`.
-  - Required cases: `<F*, T*, PRV*, ECO*>`.
-- **Permitted actions**: Read specs/code; implement inside exclusive write scope; add tests mapped to required cases; run local build/lint/architecture/package/unit/contract/Docker PG16 checks on final `head`.
-- **Output**: Actual `base` and `head` SHAs, changed paths, command results (`Pass`/`Fail`/`Blocked`/`Not run`), `F*`/`T*`/`PRV*`/`ECO*` evidence, open risks/unowned edits needed, and handoff summary (without modifying `TRACKER.md`).
-- **Stop condition**: Stop after committing locally on `<branch>` with verified `head` checks—or immediately upon hitting an unowned file need, spec conflict, or failed prerequisite. Never self-approve, push, or start the next group.
+  - Required cases: `<applicable subset of F*, T*, PRV*, ECO* for the assigned behavior + mandatory task checks>` (note deferred integrated evidence and its owning slice/gate separately).
+- **Permitted actions**: Read specs/code; implement inside exclusive write scope; add tests matching the assigned behavior and mandatory task checks; run applicable build/lint/architecture/package/unit/contract/Docker PG16 checks on final `head` (use real PG16 for transaction claims and authorized sandbox for supported provider capabilities; never claim future integration tests passed or self-waive gates).
+- **Output**: Actual `base` and `head` SHAs, changed paths, command results (`Pass`/`Fail`/`Blocked`/`Not run`), `F*`/`T*`/`PRV*`/`ECO*` evidence vs deferred slice/gate items, open risks/unowned edits needed, and handoff summary (without modifying `TRACKER.md`).
+- **Stop condition**: Report any unowned file need or unresolved decision immediately, stop the dependent work, and continue safe independent work within your exclusive write scope; stop the whole task if a prerequisite (e.g., wrong branch, changed `head`, or unintegrated dependency) blocks everything. Commit locally on `<branch>` with verified `head` checks, and never self-approve, push without authorization, or start a different assignment.
 
 ## 2. Independent review template (read-only)
 

@@ -49,8 +49,8 @@ Protect money, credits, receipts, and time-bounded coverage under concurrency, c
 
 ## Required evidence
 
-- Real PostgreSQL 16 tests with independent connections and explicit race barriers covering `T01`–`T07`, `T12`, `T18`–`T24`, and `ECO-01`–`ECO-06`.
-- Exact integer vectors (large `bigint` products, non-divisible `floor(C * R / P)` splits, leap-day/month-end boundaries) and ledger-from-events reconstruction matching row state.
+- Verification matching the assigned behavior plus all mandatory task checks: pure primitives (e.g., `RQXP-1B.1`) prove exact integer and currency vectors without claiming later checkout or settlement integration tests passed, while any transaction, lock, constraint, or concurrency claim still strictly requires real PostgreSQL 16 tests with independent connections and explicit race barriers.
+- Record deferred integrated evidence (`T01`–`T07`, `T12`, `T18`–`T24`, `ECO-01`–`ECO-06`, ledger-from-events reconstruction) with its owning slice or release gate; retain all mandatory slice, release, and database gates (no self-waivers).
 
 ## When to pause
 
