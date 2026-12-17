@@ -9,9 +9,11 @@
   "scripts": {
     "build": "turbo run build",
     "lint": "eslint packages apps scripts && turbo run lint && node scripts/check-architecture.mjs",
-    "architecture": "dependency-cruiser --config .dependency-cruiser.cjs packages apps && node scripts/check-architecture.mjs",
+    "architecture": "dependency-cruiser --config .dependency-cruiser.cjs packages apps && node scripts/check-architecture.mjs && node scripts/test-architecture.mjs",
     "publint": "pnpm --filter './packages/**' exec publint --strict",
     "attw": "pnpm --filter './packages/**' exec attw --pack . --profile node16",
+    "test:unit": "pnpm --filter @rooqx-pay/core test:unit",
+    "test:contracts": "pnpm --filter @rooqx-pay/core test:contracts",
     "test:integration": "pnpm --filter @rooqx-pay/core test:integration",
     "migrate": "pnpm --filter @rooqx-pay/cli exec node bin/rqxp.js migrate",
     "dev": "pnpm --filter @rooqx-pay/playground dev",
