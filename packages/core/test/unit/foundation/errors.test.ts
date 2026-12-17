@@ -6,6 +6,7 @@ import {
   isRooqxError,
   toSafeError,
   type AnyRooqxError,
+  type ErrorNextAction,
   type RooqxErrorCode,
   type SafeError
 } from "../../../src/foundation/errors";
@@ -17,21 +18,13 @@ function assertNever(value: never): never {
 function classifyNextStep(safe: SafeError): string {
   switch (safe.code) {
     case "IDEMPOTENCY_CONFLICT":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "IDEMPOTENCY_IN_PROGRESS":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "SESSION_EXPIRED":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "IDEMPOTENCY_KEY_REQUIRED":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "VALIDATION_ERROR":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "UNSUPPORTED_CAPABILITY":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "TRANSACTION_ROLLBACK":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "OUTCOME_UNKNOWN":
-      return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     case "INTERNAL_ERROR":
       return `${safe.outcome}:${safe.retryable}:${safe.nextAction}`;
     default:
@@ -141,10 +134,28 @@ describe("foundation typed errors (RQXP-1B.2)", () => {
     expect(inProgress.nextAction).toBe("wait_or_check_status");
     expect(canRetrySameOperation(inProgress)).toBe(false);
 
-    expect(expired.outcome).toBe("not_applied");
+    expect(expired.outcome).toBe("unknown");
     expect(expired.retryable).toBe(false);
-    expect(expired.nextAction).toBe("start_new_session");
+    expect(expired.nextAction).toBe("wait_or_check_status");
+    expect(expired.message).toBe(
+      "This checkout session has expired. Check the existing order before continuing."
+    );
     expect(canRetrySameOperation(expired)).toBe(false);
+    expect(toSafeError(expired)).toEqual({
+      code: "SESSION_EXPIRED",
+      message: "This checkout session has expired. Check the existing order before continuing.",
+      outcome: "unknown",
+      retryable: false,
+      nextAction: "wait_or_check_status"
+    });
+    expect(JSON.parse(JSON.stringify(expired))).toEqual(toSafeError(expired));
+
+    // Pending, expired, conflicting, rollback, and uncertain operations remain distinct.
+    expect(new Set([
+      inProgress.outcome,
+      expired.outcome,
+      conflict.outcome
+    ]).size).toBe(3);
 
     expect(missingKey.outcome).toBe("not_applied");
     expect(missingKey.retryable).toBe(false);
@@ -435,98 +446,215 @@ describe("foundation typed errors (RQXP-1B.2)", () => {
     expect(proxyTraps).toBe(0);
   });
 
-  test("rejects invalid codes and contradictory recovery states at compile time", () => {
-    // Narrowly scoped negative type assertions checked by tsc --noEmit (pnpm lint).
-    if (false as boolean) {
-      // @ts-expect-error -- unknown error code must be rejected
-      new RooqxError("UNKNOWN_CODE");
+  test("ignores active, throwing, and revoked proxy options in constructor without running traps (C1)", () => {
+    const marker = "Bearer synthetic_proxy_trap_secret_99";
+    let trapCalls = 0;
 
-      // @ts-expect-error -- raw message option is forbidden
-      new RooqxError("VALIDATION_ERROR", { message: "raw user message" });
-
-      // @ts-expect-error -- raw cause option is forbidden
-      new RooqxError("INTERNAL_ERROR", { cause: new Error("secret") });
-
-      // @ts-expect-error -- unknown provider must be rejected
-      new RooqxError("UNSUPPORTED_CAPABILITY", { provider: "square" });
-
-      // @ts-expect-error -- unknown environment must be rejected
-      new RooqxError("UNSUPPORTED_CAPABILITY", { environment: "staging" });
-
-      const badUnknownRetry: SafeError<"OUTCOME_UNKNOWN"> = {
-        code: "OUTCOME_UNKNOWN",
-        message: "unknown",
-        outcome: "unknown",
-        // @ts-expect-error -- OUTCOME_UNKNOWN cannot be retryable
-        retryable: true,
-        nextAction: "reconcile_operation"
+    function createTrappingProxy(thrown: unknown): unknown {
+      const failTrap = (trap: string): never => {
+        trapCalls += 1;
+        void trap;
+        throw thrown;
       };
-
-      const badUnknownAction: SafeError<"OUTCOME_UNKNOWN"> = {
-        code: "OUTCOME_UNKNOWN",
-        message: "unknown",
-        outcome: "unknown",
-        retryable: false,
-        // @ts-expect-error -- OUTCOME_UNKNOWN cannot suggest retrying a fresh/same send
-        nextAction: "retry_same_operation"
-      };
-
-      const badInProgressRetry: SafeError<"IDEMPOTENCY_IN_PROGRESS"> = {
-        code: "IDEMPOTENCY_IN_PROGRESS",
-        message: "in progress",
-        outcome: "in_progress",
-        // @ts-expect-error -- IDEMPOTENCY_IN_PROGRESS cannot be retryable
-        retryable: true,
-        nextAction: "wait_or_check_status"
-      };
-
-      const badConflictRetry: SafeError<"IDEMPOTENCY_CONFLICT"> = {
-        code: "IDEMPOTENCY_CONFLICT",
-        message: "conflict",
-        outcome: "not_applied",
-        // @ts-expect-error -- IDEMPOTENCY_CONFLICT cannot be retryable
-        retryable: true,
-        nextAction: "resolve_conflict"
-      };
-
-      const badExpiredRetry: SafeError<"SESSION_EXPIRED"> = {
-        code: "SESSION_EXPIRED",
-        message: "expired",
-        outcome: "not_applied",
-        // @ts-expect-error -- SESSION_EXPIRED cannot be retryable
-        retryable: true,
-        nextAction: "start_new_session"
-      };
-
-      const badRollbackOutcome: SafeError<"TRANSACTION_ROLLBACK"> = {
-        code: "TRANSACTION_ROLLBACK",
-        message: "rollback",
-        // @ts-expect-error -- TRANSACTION_ROLLBACK cannot have unknown outcome
-        outcome: "unknown",
-        retryable: true,
-        nextAction: "retry_same_operation"
-      };
-
-      const badInternalRetry: SafeError<"INTERNAL_ERROR"> = {
-        code: "INTERNAL_ERROR",
-        message: "internal",
-        outcome: "unknown",
-        // @ts-expect-error -- INTERNAL_ERROR cannot be retryable
-        retryable: true,
-        nextAction: "reconcile_operation"
-      };
-
-      void [
-        badUnknownRetry,
-        badUnknownAction,
-        badInProgressRetry,
-        badConflictRetry,
-        badExpiredRetry,
-        badRollbackOutcome,
-        badInternalRetry
-      ];
+      return new Proxy(
+        {},
+        {
+          get: () => failTrap("get"),
+          has: () => failTrap("has"),
+          ownKeys: () => failTrap("ownKeys"),
+          getOwnPropertyDescriptor: () => failTrap("getOwnPropertyDescriptor"),
+          getPrototypeOf: () => failTrap("getPrototypeOf")
+        }
+      );
     }
 
-    expect(true).toBe(true);
+    const throwingMarkerProxy = createTrappingProxy(new Error(`Leak ${marker}`));
+    const unknownFromMarkerProxy = new RooqxError(
+      "OUTCOME_UNKNOWN",
+      throwingMarkerProxy as unknown as undefined
+    );
+    expect(trapCalls).toBe(0);
+    expect(unknownFromMarkerProxy.code).toBe("OUTCOME_UNKNOWN");
+    expect(unknownFromMarkerProxy.outcome).toBe("unknown");
+    expect(unknownFromMarkerProxy.retryable).toBe(false);
+    expect(unknownFromMarkerProxy.nextAction).toBe("reconcile_operation");
+    expect("provider" in unknownFromMarkerProxy).toBe(false);
+    expect("environment" in unknownFromMarkerProxy).toBe(false);
+    expect(canRetrySameOperation(unknownFromMarkerProxy)).toBe(false);
+    for (const text of [
+      unknownFromMarkerProxy.message,
+      String(unknownFromMarkerProxy),
+      JSON.stringify(unknownFromMarkerProxy),
+      JSON.stringify(toSafeError(unknownFromMarkerProxy))
+    ]) {
+      expect(text).not.toContain(marker);
+    }
+
+    const throwingRollbackProxy = createTrappingProxy(
+      new RooqxError("TRANSACTION_ROLLBACK")
+    );
+    const unknownFromRollbackProxy = new RooqxError(
+      "OUTCOME_UNKNOWN",
+      throwingRollbackProxy as unknown as undefined
+    );
+    expect(trapCalls).toBe(0);
+    expect(unknownFromRollbackProxy.code).toBe("OUTCOME_UNKNOWN");
+    expect(unknownFromRollbackProxy.outcome).toBe("unknown");
+    expect(unknownFromRollbackProxy.retryable).toBe(false);
+    expect(unknownFromRollbackProxy.nextAction).toBe("reconcile_operation");
+    expect(canRetrySameOperation(unknownFromRollbackProxy)).toBe(false);
+
+    const revocable = Proxy.revocable({}, {});
+    revocable.revoke();
+    const unknownFromRevoked = new RooqxError(
+      "OUTCOME_UNKNOWN",
+      revocable.proxy as unknown as undefined
+    );
+    expect(unknownFromRevoked.code).toBe("OUTCOME_UNKNOWN");
+    expect(unknownFromRevoked.outcome).toBe("unknown");
+    expect(unknownFromRevoked.retryable).toBe(false);
+    expect(unknownFromRevoked.nextAction).toBe("reconcile_operation");
+    expect("provider" in unknownFromRevoked).toBe(false);
+    expect("environment" in unknownFromRevoked).toBe(false);
+    expect(canRetrySameOperation(unknownFromRevoked)).toBe(false);
+
+    // Genuinely confirmed rollback keeps its retryable advice even when diagnostic options are proxies.
+    const rollbackWithProxy = new RooqxError(
+      "TRANSACTION_ROLLBACK",
+      throwingMarkerProxy as unknown as undefined
+    );
+    const rollbackWithRevoked = new RooqxError(
+      "TRANSACTION_ROLLBACK",
+      revocable.proxy as unknown as undefined
+    );
+    expect(trapCalls).toBe(0);
+    for (const rollback of [rollbackWithProxy, rollbackWithRevoked]) {
+      expect(rollback.code).toBe("TRANSACTION_ROLLBACK");
+      expect(rollback.outcome).toBe("not_applied");
+      expect(rollback.retryable).toBe(true);
+      expect(rollback.nextAction).toBe("retry_same_operation");
+      expect(canRetrySameOperation(rollback)).toBe(true);
+      expect("provider" in rollback).toBe(false);
+      expect("environment" in rollback).toBe(false);
+      expect(String(rollback)).not.toContain(marker);
+      expect(JSON.stringify(rollback)).not.toContain(marker);
+    }
   });
 });
+
+// Compile-only negative type assertions verified by `tsc --noEmit` (`pnpm lint`).
+function verifyCompileTimeTypeRejections(): void {
+  // @ts-expect-error -- unknown error code must be rejected
+  new RooqxError("UNKNOWN_CODE");
+
+  // @ts-expect-error -- raw message option is forbidden
+  new RooqxError("VALIDATION_ERROR", { message: "raw user message" });
+
+  // @ts-expect-error -- raw cause option is forbidden
+  new RooqxError("INTERNAL_ERROR", { cause: new Error("secret") });
+
+  // @ts-expect-error -- unknown provider must be rejected
+  new RooqxError("UNSUPPORTED_CAPABILITY", { provider: "square" });
+
+  // @ts-expect-error -- unknown environment must be rejected
+  new RooqxError("UNSUPPORTED_CAPABILITY", { environment: "staging" });
+
+  // @ts-expect-error -- removed unconditional session replacement action must be rejected
+  const removedAction: ErrorNextAction = "start_new_session";
+
+  const badUnknownRetry: SafeError<"OUTCOME_UNKNOWN"> = {
+    code: "OUTCOME_UNKNOWN",
+    message: "unknown",
+    outcome: "unknown",
+    // @ts-expect-error -- OUTCOME_UNKNOWN cannot be retryable
+    retryable: true,
+    nextAction: "reconcile_operation"
+  };
+
+  const badUnknownAction: SafeError<"OUTCOME_UNKNOWN"> = {
+    code: "OUTCOME_UNKNOWN",
+    message: "unknown",
+    outcome: "unknown",
+    retryable: false,
+    // @ts-expect-error -- OUTCOME_UNKNOWN cannot suggest retrying a fresh/same send
+    nextAction: "retry_same_operation"
+  };
+
+  const badInProgressRetry: SafeError<"IDEMPOTENCY_IN_PROGRESS"> = {
+    code: "IDEMPOTENCY_IN_PROGRESS",
+    message: "in progress",
+    outcome: "in_progress",
+    // @ts-expect-error -- IDEMPOTENCY_IN_PROGRESS cannot be retryable
+    retryable: true,
+    nextAction: "wait_or_check_status"
+  };
+
+  const badConflictRetry: SafeError<"IDEMPOTENCY_CONFLICT"> = {
+    code: "IDEMPOTENCY_CONFLICT",
+    message: "conflict",
+    outcome: "not_applied",
+    // @ts-expect-error -- IDEMPOTENCY_CONFLICT cannot be retryable
+    retryable: true,
+    nextAction: "resolve_conflict"
+  };
+
+  const badExpiredOutcome: SafeError<"SESSION_EXPIRED"> = {
+    code: "SESSION_EXPIRED",
+    message: "expired",
+    // @ts-expect-error -- SESSION_EXPIRED cannot claim no payment occurred
+    outcome: "not_applied",
+    retryable: false,
+    nextAction: "wait_or_check_status"
+  };
+
+  const badExpiredAction: SafeError<"SESSION_EXPIRED"> = {
+    code: "SESSION_EXPIRED",
+    message: "expired",
+    outcome: "unknown",
+    retryable: false,
+    // @ts-expect-error -- SESSION_EXPIRED cannot advise unconditional replacement
+    nextAction: "start_new_session"
+  };
+
+  const badExpiredRetry: SafeError<"SESSION_EXPIRED"> = {
+    code: "SESSION_EXPIRED",
+    message: "expired",
+    outcome: "unknown",
+    // @ts-expect-error -- SESSION_EXPIRED cannot be retryable
+    retryable: true,
+    nextAction: "wait_or_check_status"
+  };
+
+  const badRollbackOutcome: SafeError<"TRANSACTION_ROLLBACK"> = {
+    code: "TRANSACTION_ROLLBACK",
+    message: "rollback",
+    // @ts-expect-error -- TRANSACTION_ROLLBACK cannot have unknown outcome
+    outcome: "unknown",
+    retryable: true,
+    nextAction: "retry_same_operation"
+  };
+
+  const badInternalRetry: SafeError<"INTERNAL_ERROR"> = {
+    code: "INTERNAL_ERROR",
+    message: "internal",
+    outcome: "unknown",
+    // @ts-expect-error -- INTERNAL_ERROR cannot be retryable
+    retryable: true,
+    nextAction: "reconcile_operation"
+  };
+
+  void [
+    removedAction,
+    badUnknownRetry,
+    badUnknownAction,
+    badInProgressRetry,
+    badConflictRetry,
+    badExpiredOutcome,
+    badExpiredAction,
+    badExpiredRetry,
+    badRollbackOutcome,
+    badInternalRetry
+  ];
+}
+
+void verifyCompileTimeTypeRejections;

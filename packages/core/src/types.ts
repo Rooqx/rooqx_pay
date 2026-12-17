@@ -16,7 +16,6 @@ export type ErrorOutcome = "not_applied" | "in_progress" | "unknown";
 export type ErrorNextAction =
   | "resolve_conflict"
   | "wait_or_check_status"
-  | "start_new_session"
   | "fix_input"
   | "retry_same_operation"
   | "reconcile_operation";
@@ -51,9 +50,9 @@ export interface SafeErrorByCode {
   readonly SESSION_EXPIRED: SafeErrorContext & {
     readonly code: "SESSION_EXPIRED";
     readonly message: string;
-    readonly outcome: "not_applied";
+    readonly outcome: "unknown";
     readonly retryable: false;
-    readonly nextAction: "start_new_session";
+    readonly nextAction: "wait_or_check_status";
   };
   readonly IDEMPOTENCY_KEY_REQUIRED: SafeErrorContext & {
     readonly code: "IDEMPOTENCY_KEY_REQUIRED";

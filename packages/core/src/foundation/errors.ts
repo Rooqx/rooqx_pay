@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import type {
   Environment,
   ErrorNextAction,
@@ -51,11 +52,12 @@ const ERROR_DEFINITIONS: ErrorDefinitionMap = {
     retryable: false,
     nextAction: "wait_or_check_status"
   },
+  // A checkout link can expire while its payment is still settling. Check the same order first.
   SESSION_EXPIRED: {
-    message: "This checkout session has expired and cannot be used to start payment.",
-    outcome: "not_applied",
+    message: "This checkout session has expired. Check the existing order before continuing.",
+    outcome: "unknown",
     retryable: false,
-    nextAction: "start_new_session"
+    nextAction: "wait_or_check_status"
   },
   IDEMPOTENCY_KEY_REQUIRED: {
     message: "A durable idempotency key is required before starting this operation.",
@@ -134,7 +136,7 @@ const safeErrorStore = new WeakMap<object, SafeError>();
 
 function readDataDescriptor(target: object, key: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  // Skip accessor properties so untrusted option objects cannot trigger side effects during construction.
+  // Read only own data descriptors on non-proxy objects so accessor getters never run.
   if (descriptor === undefined || !("value" in descriptor)) {
     return undefined;
   }
@@ -142,31 +144,22 @@ function readDataDescriptor(target: object, key: string): unknown {
 }
 
 function sanitizeContext(options: unknown): SafeErrorContext {
-  if (typeof options !== "object" || options === null) {
+  // Optional diagnostics must never replace the original failure or change retry advice.
+  if (typeof options !== "object" || options === null || types.isProxy(options)) {
     return {};
   }
 
   const rawProvider = readDataDescriptor(options, "provider");
   const rawEnvironment = readDataDescriptor(options, "environment");
-  const provider =
-    typeof rawProvider === "string" && ALLOWED_PROVIDERS.has(rawProvider)
-      ? (rawProvider as ProviderId)
-      : undefined;
-  const environment =
-    typeof rawEnvironment === "string" && ALLOWED_ENVIRONMENTS.has(rawEnvironment)
-      ? (rawEnvironment as Environment)
-      : undefined;
+  const context: { provider?: ProviderId; environment?: Environment } = {};
 
-  if (provider !== undefined && environment !== undefined) {
-    return { provider, environment };
+  if (typeof rawProvider === "string" && ALLOWED_PROVIDERS.has(rawProvider)) {
+    context.provider = rawProvider as ProviderId;
   }
-  if (provider !== undefined) {
-    return { provider };
+  if (typeof rawEnvironment === "string" && ALLOWED_ENVIRONMENTS.has(rawEnvironment)) {
+    context.environment = rawEnvironment as Environment;
   }
-  if (environment !== undefined) {
-    return { environment };
-  }
-  return {};
+  return context;
 }
 
 function buildSafeSnapshot(
@@ -174,34 +167,14 @@ function buildSafeSnapshot(
   context: SafeErrorContext
 ): SafeError {
   const def = ERROR_DEFINITIONS[code];
-  const base = {
+  return Object.freeze({
     code,
     message: def.message,
     outcome: def.outcome,
     retryable: def.retryable,
-    nextAction: def.nextAction
-  };
-
-  if (context.provider !== undefined && context.environment !== undefined) {
-    return Object.freeze({
-      ...base,
-      provider: context.provider,
-      environment: context.environment
-    }) as unknown as SafeError;
-  }
-  if (context.provider !== undefined) {
-    return Object.freeze({
-      ...base,
-      provider: context.provider
-    }) as unknown as SafeError;
-  }
-  if (context.environment !== undefined) {
-    return Object.freeze({
-      ...base,
-      environment: context.environment
-    }) as unknown as SafeError;
-  }
-  return Object.freeze(base) as unknown as SafeError;
+    nextAction: def.nextAction,
+    ...context
+  }) as SafeError;
 }
 
 /**
@@ -293,8 +266,9 @@ export function toSafeError(value: unknown): SafeError {
 }
 
 /**
- * Returns `true` only for a genuine `RooqxError` whose outcome is proved `"not_applied"`
- * and safe to retry with the same command identity (currently `TRANSACTION_ROLLBACK`).
+ * Returns `true` only for a genuine `RooqxError` representing trusted evidence of a rollback
+ * (`TRANSACTION_ROLLBACK`), where retrying the same business identity is safe.
+ * This helper classifies only the caller-supplied error and cannot independently verify a transaction.
  */
 export function canRetrySameOperation(value: unknown): boolean {
   if (typeof value !== "object" || value === null) {
