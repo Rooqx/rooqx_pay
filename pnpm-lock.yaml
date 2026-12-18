@@ -91,6 +91,12 @@ importers:
 
   packages/core:
     dependencies:
+      kysely:
+        specifier: ^0.28.20
+        version: 0.28.20
+      pg:
+        specifier: ^8.16.0
+        version: 8.23.1
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -100,9 +106,6 @@ importers:
         version: 12.2.3(bare-buffer@3.7.4)(supports-color@7.2.0)
       '@types/pg':
         specifier: ^8.15.0
-        version: 8.23.1
-      pg:
-        specifier: ^8.16.0
         version: 8.23.1
       vitest:
         specifier: ^3.2.0
@@ -1866,6 +1869,10 @@ packages:
   kleur@3.0.3:
     resolution: {integrity: sha512-eTIzlVOSUR+JxdDFepEYcBMtZ9Qqdef+rnzWdRZuMbOywu5tO2w2N7rqjoANZ5k9vywhL6Br1VRjUIgTQx4E8w==}
     engines: {node: '>=6'}
+
+  kysely@0.28.20:
+    resolution: {integrity: sha512-D7rXCs0Psxq2hqjg15PGzk/k2bsWY1ohT9o/Xzl8SzgWExT6GiHCz4Z0NP1z5uOE3WBG7gJ46kYdgLYCOlaLoA==}
+    engines: {node: '>=20.0.0'}
 
   levn@0.4.1:
     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
@@ -4336,6 +4343,8 @@ snapshots:
       '@keyv/serialize': 1.1.1
 
   kleur@3.0.3: {}
+
+  kysely@0.28.20: {}
 
   levn@0.4.1:
     dependencies:
