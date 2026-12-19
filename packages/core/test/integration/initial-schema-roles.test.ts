@@ -122,7 +122,39 @@ test("F23: reporting has only a masked, installation-scoped test-mode aggregate"
     expect(result.rows.every(r => r.environment === "test" && r.project_id === project)).toBe(true);
     expect(Object.keys(result.rows[0]).sort()).toEqual(["project_id", "environment", "currency", "status", "payment_count", "amount_minor"].sort());
     expect(result.rows[0].amount_minor).toBe("9007199254740993");
-    for (const sql of ["SELECT * FROM rooqx_pay.payments", "SELECT * FROM rooqx_pay.customers", "SELECT ciphertext FROM rooqx_pay.encrypted_secrets", "SELECT * FROM rooqx_pay.admin_sessions", "DELETE FROM rooqx_pay.payment_report"]) await denied(c, sql);
+    const privileges = await c.query(`
+      SELECT
+        pg_catalog.has_table_privilege(current_user, report, 'SELECT') AS can_select,
+        pg_catalog.has_table_privilege(current_user, report, 'SELECT WITH GRANT OPTION') AS can_grant_select,
+        pg_catalog.has_table_privilege(current_user, report, 'INSERT') AS can_insert,
+        pg_catalog.has_table_privilege(current_user, report, 'UPDATE') AS can_update,
+        pg_catalog.has_table_privilege(current_user, report, 'DELETE') AS can_delete,
+        pg_catalog.has_table_privilege(current_user, report, 'TRUNCATE') AS can_truncate,
+        pg_catalog.has_table_privilege(current_user, report, 'REFERENCES') AS can_reference,
+        pg_catalog.has_table_privilege(current_user, report, 'TRIGGER') AS can_trigger,
+        pg_catalog.has_any_column_privilege(current_user, report, 'INSERT') AS can_insert_column,
+        pg_catalog.has_any_column_privilege(current_user, report, 'UPDATE') AS can_update_column,
+        pg_catalog.has_any_column_privilege(current_user, report, 'REFERENCES') AS can_reference_column,
+        pg_catalog.has_any_column_privilege(current_user, report, 'SELECT WITH GRANT OPTION') AS can_grant_column_select
+      FROM (SELECT 'rooqx_pay.payment_report'::pg_catalog.regclass AS report) AS target
+    `);
+    expect(privileges.rows).toStrictEqual([{
+      can_select: true,
+      can_grant_select: false,
+      can_insert: false,
+      can_update: false,
+      can_delete: false,
+      can_truncate: false,
+      can_reference: false,
+      can_trigger: false,
+      can_insert_column: false,
+      can_update_column: false,
+      can_reference_column: false,
+      can_grant_column_select: false
+    }]);
+    for (const sql of ["SELECT * FROM rooqx_pay.payments", "SELECT * FROM rooqx_pay.customers", "SELECT ciphertext FROM rooqx_pay.encrypted_secrets", "SELECT * FROM rooqx_pay.admin_sessions"]) await denied(c, sql);
+    // An aggregate view can reject DELETE even when the caller has DELETE privilege.
+    await denied(c, "DELETE FROM rooqx_pay.payment_report", "55000");
   });
 });
 
