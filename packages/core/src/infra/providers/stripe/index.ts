@@ -69,6 +69,12 @@ function id(value: string | undefined, prefix: string): string {
 function scopeEqual(a: ProviderScope, b: ProviderScope): boolean {
   return a.provider === b.provider && a.merchantRef === b.merchantRef && a.environment === b.environment && a.apiVersion === b.apiVersion;
 }
+/** Expanded invoice evidence must stay in the same environment as its signed delivery. */
+function invoiceModeMatches(invoice: z.infer<typeof schemas.invoice>, livemode: boolean): boolean {
+  return invoice.livemode === livemode &&
+    !invoice.lines?.data.some(line => line.livemode !== undefined && line.livemode !== livemode) &&
+    !invoice.payments?.data.some(payment => payment.livemode !== livemode);
+}
 function money(currency: string, digits: string, endpoint: "checkout" | "refund" | "plan" = "checkout") {
   const c = currency.toUpperCase() as SupportedCurrency;
   if (!Object.hasOwn(CURRENCY_EXPONENTS, c)) return invalid();
@@ -444,8 +450,8 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
       // This endpoint is dedicated to the direct account; Stripe omits account for ordinary account events.
       // Signed delivery is evidence, not permission to mutate. Correlate to a trusted local reference.
       const obj = e.data.object;
-      const shape = z.object({ object: z.string(), id: schemas.event.shape.id, metadata: schemas.metadata.optional() }).safeParse(obj);
-      if (!shape.success) return finish({ observations: [], reviewRequired: true });
+      const shape = z.object({ object: z.string(), id: schemas.event.shape.id, metadata: schemas.metadata.optional(), livemode: z.boolean().optional() }).safeParse(obj);
+      if (!shape.success || (shape.data.livemode !== undefined && shape.data.livemode !== e.livemode)) return finish({ observations: [], reviewRequired: true });
       const d = shape.data;
       let resource: Observation["resource"];
       let ids: Record<string, string> = { event: e.id };
@@ -454,6 +460,11 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
         case "checkout.session": {
           const x = schemas.session.safeParse(obj);
           if (!x.success || !e.type.startsWith("checkout.session.") || x.data.livemode !== e.livemode) return finish({ observations: [], reviewRequired: true });
+          if (reference && x.data.client_reference_id && reference !== x.data.client_reference_id) return finish({ observations: [], reviewRequired: true });
+          if (typeof x.data.payment_intent === "object" && x.data.payment_intent &&
+              (x.data.payment_intent.livemode !== e.livemode || (typeof x.data.payment_intent.latest_charge === "object" &&
+                x.data.payment_intent.latest_charge && x.data.payment_intent.latest_charge.livemode !== e.livemode)))
+            return finish({ observations: [], reviewRequired: true });
           resource = "payment"; ids = { ...ids, session: d.id };
           if (x.data.payment_intent) ids.intent = typeof x.data.payment_intent === "string" ? x.data.payment_intent : x.data.payment_intent.id;
           if (x.data.subscription) ids.subscription = x.data.subscription;
@@ -463,6 +474,8 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
         case "payment_intent": {
           const x = schemas.intent.safeParse(obj);
           if (!x.success || !e.type.startsWith("payment_intent.") || x.data.livemode !== e.livemode) return finish({ observations: [], reviewRequired: true });
+          if (typeof x.data.latest_charge === "object" && x.data.latest_charge && x.data.latest_charge.livemode !== e.livemode)
+            return finish({ observations: [], reviewRequired: true });
           resource = "payment"; ids.intent = d.id;
           if (x.data.latest_charge) ids.charge = typeof x.data.latest_charge === "string" ? x.data.latest_charge : x.data.latest_charge.id;
           break;
@@ -480,13 +493,16 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
         case "subscription": {
           const x = schemas.subscription.safeParse(obj);
           if (!x.success || !e.type.startsWith("customer.subscription.") || x.data.livemode !== e.livemode) return finish({ observations: [], reviewRequired: true });
+          if (x.data.items.data.some(item => item.price.livemode !== e.livemode) ||
+              (typeof x.data.latest_invoice === "object" && x.data.latest_invoice && !invoiceModeMatches(x.data.latest_invoice, e.livemode)))
+            return finish({ observations: [], reviewRequired: true });
           resource = "subscription"; ids.subscription = d.id; ids.customer = x.data.customer;
           if (!x.data.items.has_more && x.data.items.data.length === 1) ids.item = x.data.items.data[0]!.id;
           break;
         }
         case "invoice": {
           const x = schemas.invoice.safeParse(obj);
-          if (!x.success || !e.type.startsWith("invoice.") || x.data.livemode !== e.livemode || !x.data.parent?.subscription_details) return finish({ observations: [], reviewRequired: true });
+          if (!x.success || !e.type.startsWith("invoice.") || !invoiceModeMatches(x.data, e.livemode) || !x.data.parent?.subscription_details) return finish({ observations: [], reviewRequired: true });
           resource = "subscription"; ids.invoice = d.id; ids.subscription = x.data.parent.subscription_details.subscription;
           reference = x.data.parent.subscription_details.metadata.reference;
           break;
@@ -506,12 +522,25 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
           const known = z.enum(["warning_needs_response", "warning_under_review", "warning_closed", "needs_response", "under_review", "won", "lost"]).safeParse(x.data.status);
           return finish({ observations: [evidence], reviewRequired: true, disputes: [{ evidence, status: known.success ? known.data : "unknown", dueBy: x.data.evidence_details.due_by }] });
         }
-        default: return finish({ observations: [], reviewRequired: true });
+        default:
+          // Only a positively scoped, structurally valid unsupported object can be
+          // retained without lookup IDs. Never promote an ambiguous empty result.
+          if (d.livemode !== e.livemode || !/^[a-z][a-z0-9_]*$/.test(d.object) ||
+              !e.type.startsWith(d.object + ".") || !/^[a-z][a-z0-9_.]{1,127}$/.test(e.type))
+            return finish({ observations: [], reviewRequired: true });
+          return finish({ observations: [], reviewRequired: true,
+            webhookIntake: { kind: "unsupported", scope, webhookVersion: options.webhookVersion, effectiveAt: e.created } });
       }
       if (!reference) return finish({ observations: [], reviewRequired: true });
       try { validateProviderReference(reference); } catch { return finish({ observations: [], reviewRequired: true }); }
       const expected = options.webhookExpectation?.(reference, resource);
-      if (!expected || !scopeEqual(expected, scope) || expected.reference !== reference || expected.resource !== resource) return finish({ observations: [], reviewRequired: true });
+      if (!expected) {
+        // Signature and provider scope are already checked. An orphan is lookup
+        // work, not a verified financial fact; the host must bind it on a later read.
+        return finish({ observations: [{ ...observation({ ...scope, reference }, resource, "verified_webhook", e.created, ids, "pending"),
+          webhookVersion: options.webhookVersion }], reviewRequired: true, webhookIntake: { kind: "lookup" } });
+      }
+      if (!scopeEqual(expected, scope) || expected.reference !== reference || expected.resource !== resource) return finish({ observations: [], reviewRequired: true });
       const invoice = d.object === "invoice" ? schemas.invoice.safeParse(obj) : undefined;
       const failure = invoice?.success && e.type === "invoice.payment_failed" && expected.ids?.invoice === ids.invoice &&
         expected.ids?.subscription === ids.subscription && !!expected.amount && invoice.data.currency === expected.amount.currency.toLowerCase() &&

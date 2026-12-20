@@ -1,0 +1,425 @@
+import { Pool } from "pg";
+import { sql } from "kysely";
+import { afterAll, beforeAll, beforeEach, expect, test } from "vitest";
+import { parseConfig } from "../../../src/foundation/config";
+import { createDatabaseClientFromConfig, type DatabaseClient } from "../../../src/infra/database/client";
+import type { DatabaseSchema } from "../../../src/infra/database/schema";
+import { runTransaction } from "../../../src/infra/database/transaction";
+import type { MerchantBinding } from "../../../src/infra/vault/eligibility";
+import { generateUuidV7 as id } from "../../../src/infra/database/uuid";
+import { resolveCustomer, bindProviderCustomer } from "../../../src/domain/customers";
+import { approveRevision, createOrder, openCheckout, type CheckoutTx } from "../../../src/domain/checkout/orders";
+import { claimCheckout, type StartResult } from "../../../src/domain/checkout/attempts";
+import { settleObservation, type VerifiedObservation } from "../../../src/domain/settlement";
+import { pollHooks, replayHook, type HookDelivery } from "../../../src/orchestration/hooks";
+import { reserveRefund, claimRefund, observeRefund } from "../../../src/domain/refunds";
+import { install, provision, roles, insert } from "../initial-schema-fixtures";
+import { startPostgres, type PostgresHarness } from "../postgres";
+import { closeSuiteResources, trackPoolRemovals, type PoolRemovals } from "../pool-cleanup";
+
+const schema = "hook_test";
+let h: PostgresHarness;
+let pool: Pool;
+let removals: PoolRemovals | undefined;
+let db: DatabaseClient<DatabaseSchema>;
+let projectId: string;
+beforeAll(async () => {
+  h = await startPostgres();
+  await provision(h);
+  await install(h, schema);
+  projectId = (await h.client.query<{id: string}>(`select id from ${schema}.projects`)).rows[0]!.id;
+  pool = new Pool({connectionString: h.databaseUrl, max: 32, options: `-c role=${roles.runtime}`});
+  await h.client.query("create table host_receipts (delivery_key uuid primary key, event_key text not null)");
+  await h.client.query("create table host_effects (delivery_key uuid primary key references host_receipts)");
+  removals = trackPoolRemovals(pool);
+  expect((await pool.query("select current_user as role")).rows[0].role).toBe(roles.runtime);
+  db = createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment: "test", deployment: "local", database: pool, schema}));
+});
+beforeEach(async () => { await h.client.query(`delete from ${schema}.hook_deliveries`); });
+afterAll(() => closeSuiteResources({ label: "hooks", database: db, pool, removals, harness: h }));
+
+async function transact<T>(work: (tx: CheckoutTx) => Promise<T>): Promise<T> {
+  const result = await runTransaction(db, work);
+  if (result.status !== "committed") throw result.error;
+  return result.value;
+}
+async function now(): Promise<Date> {
+  return (await h.client.query<{now: Date}>("select clock_timestamp() as now")).rows[0]!.now;
+}
+const policy = {destination: "synthetic-store", assignee: "synthetic-reviewer"};
+const expires = async () => new Date((await now()).getTime() + 120_000);
+
+async function fixture(mode: "payment" | "credits" = "payment", existingBinding?: MerchantBinding) {
+  const scope = {projectId, environment: "test" as const};
+  const identity = {externalId: id()};
+  const customer = await transact(tx => resolveCustomer(tx, scope, identity, {scope, identity}));
+  const binding = existingBinding ?? {...scope, accountId: id(), provider: "stripe" as const, merchantRef: id()};
+  if (!existingBinding) {
+    await insert(h.client, schema, "merchant_provider_accounts", {id: binding.accountId,
+    project_id: projectId, environment: "test", provider: binding.provider, merchant_ref: binding.merchantRef,
+    verified_at: await now()});
+  await insert(h.client, schema, "credential_versions", {id: id(), project_id: projectId, environment: "test",
+    account_id: binding.accountId, purpose: "api", version: 1, source: "environment", activated_at: await now()});
+  }
+  const remoteCustomerId = id();
+  await transact(tx => bindProviderCustomer(tx, customer, binding, remoteCustomerId,
+    {customer, binding, remoteId: remoteCustomerId}));
+  const orderId = await transact(tx => createOrder(tx, customer, id()));
+  const order = {...customer, orderId};
+  const terms = mode === "payment" ? {features: ["download"]} : {units: "250"};
+  const revisionId = await transact(tx => approveRevision(tx, order, {mode, amountMinor: 100n, currency: "USD", terms}));
+  const expiry = await expires();
+  const sessionId = await transact(tx => openCheckout(tx, order, revisionId, expiry));
+  return {...order, sessionId, revisionId, binding, credentialVersion: 1, remoteCustomerId, mode};
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Dispatch = Extract<StartResult, {kind: "dispatch"}>;
+async function start(f: Fixture): Promise<Dispatch> {
+  const r = await transact(tx => claimCheckout(tx, f));
+  if (r.kind !== "dispatch") throw new Error("Expected dispatch owner");
+  return r;
+}
+
+async function capture(f: Fixture, dispatch: Dispatch): Promise<VerifiedObservation & {kind: "capture"}> {
+  return {kind: "capture", captureId: id(), capturedAt: await now(), binding: f.binding,
+    customerId: f.customerId, remoteCustomerId: f.remoteCustomerId, reference: dispatch.reference,
+    revisionId: f.revisionId, mode: f.mode, amountMinor: 100n, currency: "USD", factKey: id(),
+    source: "lookup", correlationId: id(), generation: dispatch.claim.generation};
+}
+
+async function waitFor(predicate: () => Promise<boolean>) {
+  const deadline = Date.now() + 10_000;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) throw new Error("Checkout lock barrier timed out");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+async function counts(f: Fixture) {
+  return transact(async tx => {
+    const payments = await tx.db.selectFrom("payments").selectAll().where("order_id", "=", f.orderId).execute();
+    const receipts = await tx.db.selectFrom("purchase_receipts").selectAll().where("order_id", "=", f.orderId).execute();
+    const cases = await tx.db.selectFrom("adjustment_cases").selectAll().where("customer_id", "=", f.customerId).execute();
+    const grants = await tx.db.selectFrom("entitlement_grants").selectAll().where("customer_id", "=", f.customerId).execute();
+    const lots = await tx.db.selectFrom("credit_buckets").selectAll().where("customer_id", "=", f.customerId).execute();
+    const ledger = await tx.db.selectFrom("credit_ledger_entries").selectAll().where("customer_id", "=", f.customerId).execute();
+    const events = await tx.db.selectFrom("payment_events").selectAll().where("customer_id", "=", f.customerId).execute();
+    const outbox = await tx.db.selectFrom("hook_deliveries").selectAll()
+      .where(sql<string>`envelope->>'customerId'`, "=", f.customerId).execute();
+    return {payments, receipts, cases, grants, lots, ledger, events, outbox};
+  });
+}
+
+
+const options = () => ({projectId, environment: "test" as const, limit: 10,
+  deadline: Date.now() + 60_000, signal: new AbortController().signal});
+
+test("T17 recovers committed settlement without a dispatch hint or Redis", async () => {
+  const f = await fixture(), a = await start(f), fact = await capture(f, a);
+  await transact(tx => settleObservation(tx, a.claim, fact, policy));
+  const before = (await counts(f)).outbox[0]!;
+  expect(before.state).toBe("pending");
+  const seen: HookDelivery[] = [];
+  const result = await pollHooks(db, options(), new Map([[policy.destination, async d => { seen.push(d); }]]));
+  expect(result.delivered).toBe(1);
+  expect(seen).toMatchObject([{deliveryKey: before.delivery_key, receiptId: before.receipt_id}]);
+  expect((await counts(f)).outbox[0]!.state).toBe("delivered");
+});
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+async function settled() {
+  const f = await fixture(), a = await start(f), fact = await capture(f, a);
+  const result = await transact(tx => settleObservation(tx, a.claim, fact, policy));
+  return {f, a, fact, result, hook: (await counts(f)).outbox[0]!};
+}
+async function due(id: string) {
+  await h.client.query(`update ${schema}.hook_deliveries set next_reconcile_at=clock_timestamp()-interval '1 second' where id=$1`, [id]);
+}
+async function expire(id: string) {
+  await h.client.query(`update ${schema}.hook_deliveries set lease_until=clock_timestamp()-interval '1 second' where id=$1`, [id]);
+}
+
+test("T17 host commits receipt and effect atomically; lost ACK retries same delivery once locally", async () => {
+  const {hook, f} = await settled();
+  let calls = 0;
+  const handlers = new Map([[policy.destination, async (d: HookDelivery) => {
+    calls++;
+    const host = await h.connect();
+    try {
+      await host.query("begin");
+      const r = await host.query("insert into host_receipts values ($1,$2) on conflict do nothing returning delivery_key",
+        [d.deliveryKey, d.eventKey]);
+      if (r.rowCount === 1) await host.query("insert into host_effects values ($1)", [d.deliveryKey]);
+      await host.query("commit");
+    } catch (err) { await host.query("rollback"); throw err; }
+    finally { await h.close(host); }
+    if (calls === 1) throw new Error("synthetic secret after host commit");
+  }]]);
+  expect((await pollHooks(db, options(), handlers)).failed).toBe(1);
+  const failed = (await counts(f)).outbox[0]!;
+  expect(failed.last_error_code).toBe("callback_failed");
+  expect(failed.next_reconcile_at!.getTime() - failed.last_admitted_at!.getTime()).toBeGreaterThanOrEqual(4000);
+  expect((await pollHooks(db, options(), handlers)).claimed).toBe(0);
+  await due(hook.id);
+  expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+  expect(calls).toBe(2);
+  for (const table of ["host_receipts", "host_effects"]) {
+    expect((await h.client.query(`select * from ${table} where delivery_key=$1`, [hook.delivery_key])).rowCount).toBe(1);
+  }
+});
+
+test("concurrent pollers skip active claims and expired generations cannot acknowledge newer work", async () => {
+  const {hook, f} = await settled();
+  const entered = latch(), release = latch();
+  const old = pollHooks(db, {...options(), limit: 1}, new Map([[policy.destination, async () => {
+    entered.resolve(); await release.promise;
+  }]]));
+  try {
+    await entered.promise;
+    expect((await pollHooks(db, options(), new Map())).claimed).toBe(0);
+    const first = (await counts(f)).outbox[0]!;
+    await expire(hook.id);
+    expect((await pollHooks(db, options(), new Map([[policy.destination, async () => {}]]))).delivered).toBe(1);
+    const second = (await counts(f)).outbox[0]!;
+    expect(BigInt(second.generation)).toBe(BigInt(first.generation) + 1n);
+  } finally { release.resolve(); }
+  expect((await old).stale).toBe(1);
+  expect((await counts(f)).outbox[0]!.state).toBe("delivered");
+});
+
+test("poisoned destinations retry five times, dead-letter visibly, and audited replay preserves identity", async () => {
+  const {hook, f} = await settled();
+  const good = await settled();
+  await h.client.query(`update ${schema}.hook_deliveries set destination='unconfigured' where id=$1`, [hook.id]);
+  const handlers = new Map([[policy.destination, async () => {}]]);
+  const first = await pollHooks(db, options(), handlers);
+  expect([first.failed, first.delivered]).toEqual([1, 1]);
+  for (let i = 2; i <= 5; i++) {
+    await due(hook.id);
+    await pollHooks(db, options(), handlers);
+  }
+  const dead = (await counts(f)).outbox[0]!;
+  expect(dead).toMatchObject({state: "dead_letter", attempts: 5, last_error_code: "destination_unavailable",
+    delivery_key: hook.delivery_key, receipt_id: hook.receipt_id, next_reconcile_at: null});
+  const replay = {...options(), deliveryKey: hook.delivery_key, actorRef: "synthetic-operator", correlationId: id()};
+  expect(await replayHook(db, {...replay, environment: "live"})).toBe(false);
+  expect(await replayHook(db, {...replay, projectId: id()})).toBe(false);
+  expect(await replayHook(db, replay)).toBe(true);
+  expect(await replayHook(db, replay)).toBe(false);
+  expect((await h.client.query(`select * from ${schema}.audit_logs where resource_ref=$1 and action='hook.replay'`, [hook.delivery_key])).rowCount).toBe(1);
+  expect((await pollHooks(db, options(), new Map([["unconfigured", async d => {
+    expect(d.deliveryKey).toBe(hook.delivery_key);
+    expect(d.receiptId).toBe(hook.receipt_id);
+  }]]))).delivered).toBe(1);
+  expect((await counts(good.f)).outbox[0]!.state).toBe("delivered");
+});
+
+test("T10 webhook, return and cron race at the existing settlement boundary; one event and delivery", async () => {
+  const f = await fixture(), a = await start(f), fact = await capture(f, a);
+  const blocker = await pool.connect();
+  let pending: Promise<unknown> | undefined;
+  try {
+    await blocker.query("begin");
+    await blocker.query(`select id from ${schema}.customers where id=$1 for update`, [f.customerId]);
+    const pid = (await blocker.query("select pg_backend_pid() as pid")).rows[0].pid;
+    pending = Promise.all((["webhook", "lookup", "reconciliation"] as const).map(source =>
+      transact(tx => settleObservation(tx, a.claim, {...fact, source, correlationId: id()}, policy))));
+    await waitFor(async () => Number((await h.client.query(
+      "select count(*) from pg_stat_activity where $1=any(pg_blocking_pids(pid))", [pid])).rows[0].count) > 0);
+  } finally { await blocker.query("rollback"); blocker.release(); }
+  await pending;
+  const s = await counts(f);
+  expect([s.receipts.length, s.grants.length, s.events.length, s.outbox.length]).toEqual([1, 1, 1, 1]);
+  expect(s.outbox[0]!.receipt_id).toBe(s.receipts[0]!.id);
+  expect(s.outbox[0]!.destination).toBe(policy.destination);
+});
+
+test("settlement rollback includes receipt, grant, event and hook; retry produces original effect once", async () => {
+  const f = await fixture(), a = await start(f), fact = await capture(f, a);
+  await expect(transact(async tx => {
+    await settleObservation(tx, a.claim, fact, policy);
+    throw new Error("synthetic rollback");
+  })).rejects.toThrow();
+  const s = await counts(f);
+  expect([s.receipts.length, s.grants.length, s.events.length, s.outbox.length]).toEqual([0, 0, 0, 0]);
+  await transact(tx => settleObservation(tx, a.claim, fact, policy));
+  expect((await counts(f)).outbox).toHaveLength(1);
+});
+
+test("refund observation rollback and replay retain one non-purchase delivery", async () => {
+  const {f, result} = await settled();
+  const request = {projectId, environment: f.environment, customerId: f.customerId, paymentId: result.paymentId, businessKey: id(), amountMinor: 25n,
+    currency: "USD", actorRef: "synthetic", destination: policy.destination};
+  const refund = await transact(tx => reserveRefund(tx, request));
+  const claim = await transact(tx => claimRefund(tx, request, refund.id));
+  const evidence = {...claim.lease!, factKey: id(), outcome: "succeeded" as const, accountId: refund.account_id,
+    captureId: claim.captureId, reference: refund.provider_ref, amountMinor: 25n, currency: "USD", actorRef: request.actorRef};
+  await expect(transact(async tx => {
+    await observeRefund(tx, request, refund.id, evidence);
+    throw new Error("synthetic rollback");
+  })).rejects.toThrow();
+  expect((await counts(f)).outbox).toHaveLength(1);
+  await transact(tx => observeRefund(tx, request, refund.id, evidence));
+  await transact(tx => observeRefund(tx, request, refund.id, evidence));
+  const all = (await counts(f)).outbox;
+  expect(all).toHaveLength(2);
+  const row = all.find(r => r.receipt_id === null)!;
+  expect(row.destination).toBe(policy.destination);
+  expect(row.envelope).toMatchObject({kind: "onRefundSucceeded", refundId: refund.id});
+  expect(row.delivery_key).not.toBe(all.find(r => r.receipt_id !== null)!.delivery_key);
+});
+
+test("scope, limit, expired fifth claims and cancellation are bounded", async () => {
+  const {hook} = await settled(), other = await settled();
+  await h.client.query(`update ${schema}.hook_deliveries set state='claimed', attempts=5, lease_owner=$2,
+    lease_until=clock_timestamp()-interval '1 second' where id=$1`, [hook.id, id()]);
+  const delivery = new Map([[policy.destination, async () => {}]]);
+  expect((await pollHooks(db, {...options(), environment: "live"}, delivery)).claimed).toBe(0);
+  expect((await pollHooks(db, {...options(), projectId: id()}, delivery)).claimed).toBe(0);
+  expect((await pollHooks(db, {...options(), deadline: Date.now()}, delivery)).claimed).toBe(0);
+  expect((await pollHooks(db, {...options(), signal: AbortSignal.abort()}, delivery)).claimed).toBe(0);
+  const r = await pollHooks(db, {...options(), limit: 1}, delivery);
+  expect(r.claimed + r.deadLetter).toBe(1);
+  await pollHooks(db, options(), delivery);
+  expect((await h.client.query(`select state from ${schema}.hook_deliveries where id=$1`, [hook.id])).rows[0].state).toBe("dead_letter");
+  expect((await counts(other.f)).outbox[0]!.state).toBe("delivered");
+});
+
+test("timeout aborts the callback and a late success cannot acknowledge the failed delivery", async () => {
+  const {f} = await settled();
+  const release = latch(), finished = latch();
+  let callbackSignal: AbortSignal | undefined;
+  const handlers = new Map([[policy.destination, async (_d: HookDelivery, signal: AbortSignal) => {
+    callbackSignal = signal;
+    await release.promise;
+    finished.resolve();
+  }]]);
+  try {
+    expect((await pollHooks(db, options(), handlers)).failed).toBe(1);
+    expect(callbackSignal?.aborted).toBe(true);
+    expect((await counts(f)).outbox[0]!.last_error_code).toBe("callback_timeout");
+  } finally { release.resolve(); }
+  await finished.promise;
+  expect((await counts(f)).outbox[0]!.state).toBe("failed");
+});
+
+test("a completion after lease expiration is stale even before another owner claims", async () => {
+  const {hook, f} = await settled();
+  const r = await pollHooks(db, {...options(), limit: 1}, new Map([[policy.destination, async () => {
+    await expire(hook.id);
+  }]]));
+  expect(r.stale).toBe(1);
+  expect((await counts(f)).outbox[0]!.state).toBe("claimed");
+  expect((await pollHooks(db, options(), new Map([[policy.destination, async () => {}]]))).delivered).toBe(1);
+});
+
+test("same event in two named destinations keeps distinct delivery identity and test cannot dispatch live", async () => {
+  const {hook, f} = await settled();
+  const sibling = id(), live = id();
+  const common = {project_id: projectId, event_key: hook.event_key, envelope: JSON.stringify(hook.envelope),
+    state: "pending", next_reconcile_at: new Date(0)};
+  // The existing producer exposes one destination. A synthetic second destination exercises the existing unique constraint.
+  await insert(h.client, schema, "hook_deliveries", {...common, id: id(), environment: "test",
+    destination: "second", delivery_key: sibling, receipt_id: hook.receipt_id});
+  await insert(h.client, schema, "hook_deliveries", {...common, id: id(), environment: "live",
+    destination: policy.destination, delivery_key: live, receipt_id: null});
+  const seen: string[] = [];
+  const handler = async (d: HookDelivery) => { seen.push(d.deliveryKey); };
+  expect((await pollHooks(db, options(), new Map([[policy.destination, handler], ["second", handler]]))).delivered).toBe(2);
+  expect(seen.sort()).toEqual([hook.delivery_key, sibling].sort());
+  expect((await counts(f)).outbox.find(r => r.delivery_key === live)!.state).toBe("pending");
+  expect((await pollHooks(db, {...options(), environment: "live"}, new Map([[policy.destination, handler]]))).delivered).toBe(1);
+  expect(seen).toContain(live);
+});
+
+test("completion lock waits are bounded by a short database timeout and leave work recoverable", async () => {
+  const {hook, f} = await settled();
+  const entered = latch(), release = latch();
+  const pending = pollHooks(db, options(), new Map([[policy.destination, async () => {
+    entered.resolve(); await release.promise;
+  }]])).then(() => "returned", () => "rejected");
+  const blocker = await pool.connect();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await entered.promise;
+    await blocker.query("begin");
+    await blocker.query(`select id from ${schema}.hook_deliveries where id=$1 for update`, [hook.id]);
+    release.resolve();
+    const result = await Promise.race([pending, new Promise<string>(resolve => {
+      timer = setTimeout(() => resolve("blocked"), 2500);
+    })]);
+    expect(result).toBe("rejected");
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    await blocker.query("rollback"); blocker.release();
+    await pending;
+  }
+  expect((await counts(f)).outbox[0]!.state).toBe("claimed");
+  await expire(hook.id);
+  expect((await pollHooks(db, options(), new Map([[policy.destination, async () => {}]]))).delivered).toBe(1);
+});
+
+test("cancellation during claim commit does not consume an undispatched attempt", async () => {
+  const {hook, f} = await settled();
+  const controller = new AbortController();
+  // Hold the claim UPDATE inside PostgreSQL until the test cancels the worker.
+  await h.client.query(`create function ${schema}.pause_claim() returns trigger language plpgsql as
+    $$ begin if new.state='claimed' then perform pg_advisory_xact_lock(21021); end if; return new; end $$`);
+  await h.client.query(`create trigger pause_claim before update on ${schema}.hook_deliveries
+    for each row execute function ${schema}.pause_claim()`);
+  const blocker = await h.connect();
+  let pending: Promise<unknown> | undefined;
+  let calls = 0;
+  try {
+    await blocker.query("begin");
+    await blocker.query("select pg_advisory_xact_lock(21021)");
+    const pid = (await blocker.query("select pg_backend_pid() as pid")).rows[0].pid;
+    pending = pollHooks(db, {...options(), signal: controller.signal}, new Map([[policy.destination, async () => { calls++; }]]));
+    await waitFor(async () => Number((await h.client.query(
+      "select count(*) from pg_stat_activity where $1=any(pg_blocking_pids(pid))", [pid])).rows[0].count) > 0);
+    controller.abort();
+  } finally { await blocker.query("rollback"); await h.close(blocker); }
+  try {
+    await pending;
+    expect(calls).toBe(0);
+    expect((await counts(f)).outbox[0]).toMatchObject({state: "pending", attempts: 0, delivery_key: hook.delivery_key});
+  } finally {
+    await h.client.query(`drop trigger pause_claim on ${schema}.hook_deliveries`);
+    await h.client.query(`drop function ${schema}.pause_claim()`);
+  }
+});
+
+test("T17 interruption after host commit allows an expired claim to recover one host effect", async () => {
+  const {hook, f} = await settled();
+  const committed = latch(), release = latch();
+  let calls = 0;
+  const handler = async (d: HookDelivery) => {
+    calls++;
+    const host = await h.connect();
+    try {
+      await host.query("begin");
+      const r = await host.query("insert into host_receipts values ($1,$2) on conflict do nothing returning delivery_key",
+        [d.deliveryKey, d.eventKey]);
+      if (r.rowCount === 1) await host.query("insert into host_effects values ($1)", [d.deliveryKey]);
+      await host.query("commit");
+    } catch (err) { await host.query("rollback"); throw err; }
+    finally { await h.close(host); }
+    if (calls === 1) { committed.resolve(); await release.promise; }
+  };
+  const handlers = new Map([[policy.destination, handler]]);
+  const first = pollHooks(db, {...options(), limit: 1}, handlers);
+  try {
+    await committed.promise;
+    await expire(hook.id);
+    expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+  } finally { release.resolve(); }
+  expect((await first).stale).toBe(1);
+  expect(calls).toBe(2);
+  expect((await h.client.query("select * from host_effects where delivery_key=$1", [hook.delivery_key])).rowCount).toBe(1);
+  expect((await counts(f)).outbox[0]!.state).toBe("delivered");
+});

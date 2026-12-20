@@ -178,7 +178,15 @@ export interface ProviderRequest extends OperationIdentity {
 }
 
 /** Result from an adapter operation: observations may require lookup rather than settlement. */
+/** Verified intake classification is separate from the adapter's financial/local-correlation result.
+ * Only a fully scoped, authenticated unsupported envelope may be retained without a lookup hint.
+ */
+export type WebhookIntake =
+  | { readonly kind: "lookup" }
+  | { readonly kind: "unsupported"; readonly scope: ProviderScope; readonly webhookVersion: string; readonly effectiveAt: number };
+
 export interface ProviderResult {
+  readonly webhookIntake?: WebhookIntake;
   readonly observations: readonly Observation[];
   readonly billingFacts?: readonly BillingFact[];
   readonly hostedUrl?: string;

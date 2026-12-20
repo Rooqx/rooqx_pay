@@ -55,9 +55,9 @@ export const webhook = z.union([
   }).transform(({ data }) => ({ kind: "payment" as const, ...data })),
   z.object({
     id: numericId, AccountId: numericId, TransactionId: numericId, FlwRef: text,
-    AmountRefunded: decimalToken, status,
+    AmountRefunded: decimalToken, status, mode: z.enum(["test", "live"]).optional(),
   }).transform(data => ({ kind: "refund" as const, id: data.id, account_id: data.AccountId,
-    charge: data.TransactionId, flw_ref: data.FlwRef, amount: data.AmountRefunded })),
+    charge: data.TransactionId, flw_ref: data.FlwRef, amount: data.AmountRefunded, mode: data.mode })),
   z.object({
     event: z.literal("subscription.cancelled"),
     data: z.object({
