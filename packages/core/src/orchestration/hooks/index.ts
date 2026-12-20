@@ -3,8 +3,9 @@ import { sql, type Selectable } from "kysely";
 import { RooqxError } from "../../foundation/errors";
 import type { DatabaseClient } from "../../infra/database/client";
 import type { DatabaseSchema, HookDeliveriesTable, JsonValue } from "../../infra/database/schema";
-import { runTransaction, type DatabaseTransaction } from "../../infra/database/transaction";
+import { runTransaction, type DatabaseTransaction, type TransactionResult } from "../../infra/database/transaction";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
+import { deliverySignal, type DeliverySignal, type SignalResult } from "../../infra/queue/bullmq/identity";
 
 type Db = DatabaseClient<DatabaseSchema>;
 type Tx = DatabaseTransaction<DatabaseSchema>;
@@ -34,6 +35,10 @@ export interface HookPollOptions extends Scope {
   readonly deadline: number;
   readonly signal: AbortSignal;
   readonly limit: number;
+  /** Pause admission without touching intake, settlement, or existing backlog. */
+  readonly paused?: boolean;
+  /** Optional exact delivery identity for queue acceleration; absent for normal polling. */
+  readonly deliveryKey?: string;
 }
 
 /** Counts committed transitions; stale completions never overwrite a newer claim. */
@@ -78,10 +83,12 @@ function update(tx: Tx, s: Scope, id: string) {
     .where("environment", "=", s.environment).where("id", "=", id);
 }
 
-async function claim(db: Db, s: Scope, owner: string, deadline: number): Promise<Row | undefined> {
+async function claim(db: Db, s: Scope, owner: string, deadline: number, deliveryKey?: string): Promise<Row | undefined> {
   return committed(db, async tx => {
     // Lock only outbox rows, not financial parents. SKIP LOCKED lets other pollers move on.
-    const row = await scoped(tx, s).selectAll().where(eb => eb.or([
+    let query = scoped(tx, s).selectAll();
+    if (deliveryKey !== undefined) query = query.where("delivery_key", "=", deliveryKey);
+    const row = await query.where(eb => eb.or([
       eb.and([eb("state", "in", ["pending", "failed"]), eb.or([
         eb("next_reconcile_at", "is", null), eb("next_reconcile_at", "<=", sql<Date>`clock_timestamp()`)
       ])]),
@@ -163,16 +170,18 @@ async function invoke(row: Row, s: Scope, handler: HookHandler | undefined, sign
  */
 export async function pollHooks(db: Db, input: HookPollOptions,
   destinations: ReadonlyMap<string, HookHandler>): Promise<HookPollResult> {
-  const s = scopeOf(input), {limit, deadline, signal} = input;
+  const s = scopeOf(input), {limit, deadline, signal, paused, deliveryKey} = input;
+  if (deliveryKey !== undefined) assertUuidV7(deliveryKey);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(deadline))
     throw new RooqxError("VALIDATION_ERROR");
   const handlers = new Map(destinations);
   const owner = generateUuidV7();
   const result: HookPollResult = {claimed: 0, delivered: 0, failed: 0, deadLetter: 0, stale: 0, deferred: 0};
   // Claim one at a time so slow destinations cannot expire leases for a prefetched batch.
-  for (let i = 0; i < limit && !signal.aborted && Date.now() + budgetMs + reserveMs <= deadline; i++) {
+  // A queue hint may claim only its named row; it cannot advance another delivery.
+  for (let i = 0; i < (deliveryKey === undefined ? limit : 1) && !paused && !signal.aborted && Date.now() + budgetMs + reserveMs <= deadline; i++) {
     const claimStarted = performance.now();
-    const row = await claim(db, s, owner, deadline);
+    const row = await claim(db, s, owner, deadline, deliveryKey);
     if (!row) break;
     if (row.state === "dead_letter") { result.deadLetter++; continue; }
     result.claimed++;
@@ -213,4 +222,21 @@ export async function replayHook(db: Db, input: HookReplayRequest): Promise<bool
       command_ref: null, correlation_id: correlationId, reason_code: "dead_letter", outcome: "recorded"}).execute();
     return true;
   });
+}
+
+/** Only signal a confirmed transaction result; uncertain or rolled-back writes rely on polling.
+ * Limit the post-commit hint to one second. Any failure leaves PostgreSQL responsible for recovery.
+ */
+export async function signalCommittedHook(result: TransactionResult<DeliverySignal>,
+  enqueue: (signal: DeliverySignal) => Promise<SignalResult>): Promise<SignalResult | "not_committed"> {
+  if (result.status !== "committed") return "not_committed";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const signal = deliverySignal(result.value);
+    const reply = await Promise.race([enqueue(signal), new Promise<"unavailable">(resolve => {
+      timer = setTimeout(() => resolve("unavailable"), 1000);
+    })]);
+    return reply === "queued" || reply === "disabled" ? reply : "unavailable";
+  } catch { return "unavailable"; }
+  finally { clearTimeout(timer); }
 }

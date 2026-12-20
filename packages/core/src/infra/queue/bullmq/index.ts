@@ -1,7 +1,15 @@
-import { unavailable } from "../../../foundation/unavailable";
+import { createBullmq, type BullmqAdapter, type BullmqOptions, type BullmqPeer } from "./runtime";
 
-/** Optional queue implementation is scheduled for Slice 2. */
-export function bullmq(_options?: unknown): never {
-  void _options;
-  return unavailable("bullmq queue");
+export type { BullmqAdapter, BullmqOptions } from "./runtime";
+export type { DeliverySignal, SignalResult } from "./identity";
+
+/** Opt-in delivery acceleration; no options means no peer import or Redis connection.
+ * Install BullMQ 5 separately. Call close() during host shutdown.
+ */
+export function bullmq(options: BullmqOptions = {enabled: false}): BullmqAdapter {
+  return createBullmq(options, async () => {
+    // Resolve the optional peer only on explicit use, including from CommonJS builds.
+    const peer: string = "bullmq";
+    return await import(peer) as BullmqPeer;
+  });
 }
