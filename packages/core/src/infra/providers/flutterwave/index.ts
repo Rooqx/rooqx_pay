@@ -8,7 +8,7 @@ import { createProviderHttpClient } from "../http-client";
 import type { CanonicalMoney } from "../../../foundation/money";
 import type { HttpCredential } from "../http-client";
 import { decodeProviderAmount, encodeProviderAmount } from "../money";
-import { routeProvider } from "../router";
+import { routeProvider, validateProviderReference } from "../router";
 import type { RouteDecision } from "../router";
 import * as schemas from "./schemas";
 
@@ -375,7 +375,7 @@ export function flutterwave(options: FlutterwaveOptions): ProviderAdapter {
     async listBanks() { return unsupported(); },
     async extendTrial() { return unsupported(); },
     async listAdjustments() { return review(); }, // Dispute lifecycle/cursor/deadline absent in shared observation.
-    async parseAndVerifyWebhook(raw: Uint8Array, headers: Headers) {
+    async parseAndVerifyWebhook(raw: Uint8Array, headers: Headers): Promise<ProviderResult> {
       if (raw.byteLength > MAX_PROVIDER_BYTES) return invalid();
       let secret: string;
       try { secret = readWebhookSecret(); } catch { return invalid(); }
@@ -398,7 +398,28 @@ export function flutterwave(options: FlutterwaveOptions): ProviderAdapter {
           r.originalChargeId === data.charge && originalFlwRef === data.flw_ref :
           r.operation === "getSubscription" && !!r.subscriptionId && (!data.id || r.subscriptionId === data.id) &&
           customerEmail === data.customer.email && planId === data.plan.id));
-      if (matches.length !== 1) return review();
+      if (matches.length !== 1) {
+        // A static header proves only the endpoint secret, not the payload.
+        // An early event needs explicit matching account scope and a usable
+        // lookup identity; an authenticated API read must establish ownership.
+        if (matches.length > 1 || data.account_id !== accountId || !data.id) return review();
+        if (data.kind === "payment") {
+          try { validateProviderReference(data.tx_ref, "payment"); } catch { return review(); }
+        }
+        // Do not treat a contradictory local binding as a new orphan.
+        if (bindings.some(({ request: r }) => r.provider === scope.provider && r.merchantRef === scope.merchantRef &&
+            r.environment === scope.environment && (data.kind === "payment" ? r.operation === "verifyPayment" &&
+              (r.reference === data.tx_ref || r.resourceId === data.id) : data.kind === "refund" ?
+              r.operation === "getRefund" && r.resourceId === data.id :
+              r.operation === "getSubscription" && r.subscriptionId === data.id))) return review();
+        const ids: Observation["ids"] = data.kind === "payment" ? { payment: data.id, transaction: data.id, charge: data.id } :
+          data.kind === "refund" ? { refund: data.id, charge: data.charge } : { subscription: data.id };
+        const now = Date.now();
+        return { observations: [{ ...scope, reference: data.kind === "payment" ? data.tx_ref : data.id,
+          schemaVersion: 1, source: "verified_webhook", observedAt: now, effectiveAt: now, resource: data.kind,
+          ids, outcome: "pending", nextAction: "verify", reason: "processing", webhookVersion: "v3" }],
+          webhookIntake: { kind: "lookup" } };
+      }
       const r = matches[0]!.request;
       if (("currency" in data && data.currency && data.currency !== r.amount.currency) ||
           (data.amount && !agrees(r, data.amount, data.kind === "refund" ? "refund" : "checkout"))) return review();

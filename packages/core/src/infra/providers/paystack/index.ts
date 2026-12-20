@@ -513,13 +513,19 @@ function webhookEvidence(scope: ProviderScope, integrationId: string, event: z.i
   const subscription = data.subscription_code ?? data.subscription?.subscription_code;
   const transaction = typeof data.transaction === "string" ? { id: data.transaction } : data.transaction;
   const ref = data.reference ?? transaction?.reference ?? data.invoice_code ?? subscription;
-  if (!ref) return { observations: [], reviewRequired: true };
   const start = data.period_start ? Date.parse(data.period_start) : undefined;
   const end = data.period_end ? Date.parse(data.period_end) : undefined;
   if ((start !== undefined || end !== undefined) && (start === undefined || end === undefined || start < 0 || end <= start))
     return { observations: [], reviewRequired: true };
   const effectiveAt = data.created_at ? Date.parse(data.created_at) : undefined;
   if (effectiveAt !== undefined && (effectiveAt < 0 || effectiveAt > Date.now() + 300_000)) return { observations: [], reviewRequired: true };
+  const handled = ["charge.success", "refund.pending", "refund.processing", "refund.needs-attention", "refund.failed", "refund.processed",
+    "charge.dispute.create", "charge.dispute.remind", "charge.dispute.resolve", "invoice.payment_failed", "subscription.create",
+    "subscription.not_renew", "subscription.disable", "invoice.create", "invoice.update"];
+  if (!handled.includes(event.event) && data.id && /^[a-z][a-z0-9_.-]{1,127}$/.test(event.event)) {
+    return { observations: [], reviewRequired: true, webhookIntake: { kind: "unsupported", scope, webhookVersion: version, effectiveAt: effectiveAt ?? Date.now() } };
+  }
+  if (!ref) return { observations: [], reviewRequired: true };
   const meta = { webhookVersion: version, ...(effectiveAt !== undefined ? { effectiveAt } : {}),
     ...(start !== undefined && end !== undefined ? { billingPeriod: { start, end } } : {}) };
   const identity = { ...scope, reference: ref };
