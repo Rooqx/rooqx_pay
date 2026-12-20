@@ -1,3 +1,371 @@
+# Slice 1 exit — Correction 01 verification candidate
+
+20 December 2026, Africa/Lagos. **Independent review required. Slice 1 remains
+open; Group 12 / Task 016 remains on hold. No approval or waiver is granted.**
+
+This is the current correction record and T01–T09 matrix. The submitted exit
+report and Task 015 history are preserved verbatim below as earlier evidence.
+Their failed runs stand; their older status tables are not this candidate's
+current results. Historical control/provider ratings and Slice 0 report are
+unchanged.
+
+## Scope and provenance
+
+Reviewed parent: `7dceb2504e9963ac30d65638cb57d04a4f86a348`, tree
+`0be4d14eb2283e11c29bad1b91fa7477fd7ad674`. Cumulative merged base:
+`03a488d9b0a13fc8afdfa3ccc8ca7690076c11fe`, tree
+`965d74ee5222a87998c5789a00c23a57f3d8a518`. Both supplied manifests, restoration
+objects, clean parent worktree, diff checks and strict fsck passed before editing.
+The correction is one local child on `review/slice-1-exit`; its final head/tree
+and both patch digests/application proofs are in HANDOFF.md and
+`evidence/provenance.json`. This report is committed before final official gates;
+`evidence/final-gates.json` binds every command to that exact clean final commit.
+
+Correction paths are limited to settlement.test.ts, credit-lots.test.ts, one
+small shared test-only pool-cleanup.ts, and this report. Existing financial test
+bodies/assertions and concurrency are byte-preserved. Production, migrations,
+shared PostgreSQL launcher, T02/T08 fixtures, dependencies, CI, exports, tracker
+and historical report text are unchanged. No remote write, provider call,
+publication, merge, deployment, Group 12 work or self-approval occurred.
+
+Read START.md and INDEPENDENT-REVIEW.md; AGENTS.md; implementation workflow;
+testing, debugging, TDD, incremental and review guidance; the current report and
+acceptance criteria. The review's C1 is a test-resource defect, not evidence of a
+production financial defect.
+
+## C1 — observed shutdown window and correction
+
+The locked pg-pool removes a client from its internal array before client.end's
+callback emits `remove`. Its `end()` promise can therefore resolve while network
+shutdown callbacks are still pending. Both original suites stopped PostgreSQL
+immediately afterward; historical runs recorded uncaught 57P01 termination errors.
+
+Before changing the candidate, a disposable copy attached connect/remove counters
+before each pool's first checkout. Immediately after pool.end, settlement had
+**32 of 32** removals outstanding and credit-lots had **31 of 32**. The diagnostic
+assertion requiring zero failed in each suite (exit 1; all 59 original test
+assertions passed). Its finally block drained actual removals to zero before
+server stop, retaining the intentional failures without manufacturing more
+termination errors. See red-shutdown-window.log and reproduce-window.py.
+
+The shared helper now observes each pool from first checkout and retains a set
+of clients whose real remove callback has not yet fired. Earlier removals are
+already accounted for. Teardown attempts wrapper close, pool.end, actual client
+removal, tracker disposal and harness stop, in order. Each awaited phase has a
+five-second bound; a leaked checkout cannot hang teardown indefinitely. Missing
+handles from partial setup are allowed. Every cleanup error is propagated in an
+AggregateError after the remaining acquired resources are attempted. Timers are
+cleared and only the helper's own listeners are detached. Counts are logged
+without serializing pg clients or connection data. There is no blanket error
+handler, ignored 57P01, fixed sleep, weakened assertion or timing retry.
+
+Eight deterministic lifecycle regressions in the owned credit suite prove:
+
+- Delayed removal holds server stop until the event arrives.
+- One and all removals completed before pool.end are correctly counted.
+- A leaked checkout bounds both pool.end and removal wait, clears timers and
+  listeners, and still attempts harness stop while propagating both timeouts.
+- Wrapper, pool and harness failures all propagate; no later cleanup is skipped.
+- Failure before harness, after harness, and after pool acquisition cleans up
+  exactly the resources that exist.
+
+Lifecycle scheduling uses controlled EventEmitters and Vitest fake timers; it
+makes no simulated SQL/financial claim. Original financial assertions and the
+real connect/remove accounting run on PostgreSQL 16.16. In both complete runs,
+each owned suite opened 32 clients, still had pending removals after pool.end,
+and reached **32 removed / zero outstanding before PostgreSQL stop**.
+
+## Current execution evidence
+
+Node 24.24.0; pnpm 11.25.0. Native PG16.16 package and digest are unchanged from
+the reviewed submission. The original documented adapter changes only
+startPostgres in a disposable copy. All 83 other source/test TypeScript files
+match the final executable candidate bytes; no binary or launcher change is
+committed. Native runs precede the documentation-only commit; no executable
+bytes changed between those runs and the final official gates.
+
+| Run | Exit and outcome | Interpretation |
+| --- | --- | --- |
+| red-shutdown-window.log | 1; 59 original tests pass, 2 intentional teardown assertions fail | Reproduces C1 in both suites before correction. |
+| green-cleanup-initial.log | 0; first 2 lifecycle cases pass, 10 unrelated tests filtered | Incremental helper check only. |
+| green-suites-01.log | 0; 67 tests in 2 files, no unhandled errors | First complete corrected settlement/credit run, including all 8 lifecycle cases. |
+| native-suites-02.log | 0; 67 tests in 2 files, no unhandled errors | Planned repeat of both owned suites. |
+| native-full-01.log | 0; 209 tests in 12 files, no unhandled errors | First complete corrected PG16 run. |
+| native-full-02.log | 0; 209 tests in 12 files, no unhandled errors | Second planned complete corrected PG16 run. |
+
+Both full runs execute the prior 201 assertions plus 8 cleanup regressions.
+No other affected suite or new failure was observed in these runs. These are two
+planned runs, not conditional retries until success. All outcomes, commands and
+UTC times are in native-runs.json/development-runs.json. Preflight build, ESLint
+and TypeScript checks also passed.
+
+All nine required gates are run individually and sequentially on the exact final
+committed revision, with optional telemetry disabled. Raw logs and actual exit
+codes are authoritative; they are recorded in final-gates.json after this report
+is committed.
+
+| Required command | Final-commit result | Scope |
+| --- | --- | --- |
+| pnpm install --frozen-lockfile | Pass, exit 0 | Unchanged lockfile/dependencies. |
+| pnpm build | Pass, exit 0 | Six workspaces. |
+| pnpm lint | Pass, exit 0 | ESLint, workspace types, source guards. |
+| pnpm architecture | Pass, exit 0 | Dependency rules, source guards, 34 fixture probes. |
+| pnpm publint | Pass, exit 0 | Four publishable packages. |
+| pnpm attw | Pass, exit 0 | Four packages, Node16 profile. |
+| pnpm test:unit | Pass, exit 0 | 220 tests / 18 files. |
+| pnpm test:contracts | Pass, exit 0 | One offline contract. |
+| pnpm test:integration | BLOCKED, exit 1 | No working container runtime; 209 tests skipped after setup failures. |
+
+Native PG16 is supplemental, not a waiver of the official Testcontainers gate.
+The supplied hosted main CI evidence is for merged base 03a488d, with 195 tests;
+it predates the 6 exit tests and these 8 cleanup cases. It does not prove this
+candidate passed hosted CI. The writer's earlier 4 settlement 57P01 errors and
+the reviewer's 2 credit-lots 57P01 errors remain preserved failures in the archive.
+The scoped correction and two clean native runs do not erase those observations.
+
+## Current T01–T09 matrix
+
+All rows below describe executed **supplemental native PG16** behavior, not final
+schema/trigger approval, official-container success, live provider evidence or
+Slice 1 sign-off. Both full logs execute the complete current integration suite.
+
+| Scenario | Specific current evidence | Limits and remaining owner |
+| --- | --- | --- |
+| T01 | settlement.test.ts: 100 starts over two revisions yield one dispatch and 99 pending results; stale/expired owners cannot replace current state. 49 tests pass in both focused repeats and both full runs; removal count is zero before server stop. | Slice 2/browser owners retain real tabs, provider initialization/redirect evidence. CI/reviewer must run official PG16 and issue disposition. |
+| T02 | Unchanged credit-exit.test.ts: four SIGKILL vectors, grant/spend before and after real COMMIT, monotonic reclaim/stale fences, cleanup cache eviction, stable resource/outcome/group. One +8 or -3/-5 group; lots reconcile. Both full runs pass. | Deadlines advanced in privileged fixture SQL; no 48-hour wall-clock or machine power-cut claim. Official PG16 and independent review remain. |
+| T03 | refund-reservations.test.ts: two 60 reservations under an observed payment barrier preserve the 100 limit; prior 60 confirmation plus 40 reservation, unknown replies, lease/cache/stale/correction regressions. All 34 cases pass in both full runs. | Provider sends/verification, rail-specific lost replies/imports and later adjustment workflow retain Slice 2/3 owners. |
+| T04 | credit-lots.test.ts: 100 ten-unit spends against 250 over 3 lots yield 25 successes and 75 insufficient results; groups/lots reconcile and remain nonnegative. Corrected teardown drains actual removals to zero. | SQL concurrency evidence; no public SDK/host flow claim. CI/reviewer own official run and financial disposition. |
+| T05 | credit-lots.test.ts: observes a real lot-lock wait across expiry; uses post-lock time and checks spend/clawback serial behavior. Existing assertions unchanged and pass twice in full runs. Refund suite also checks lease expiry during a lot wait. | Not a long production outage. Official PG16/reviewer remain required. |
+| T06 | credit-lots/refund suites: settlement-purchased lots, partial/duplicate and cumulative 33/33/34 assessment, spent/expired shortfall, opt-out, zero effect, unrelated lots and rollback assertions pass. | No provider import, delivery or reviewed adjustment/reversal workflow approval; Slice 2/3 owners remain. |
+| T07 | initial-schema, initial-schema-roles and customers-vault suites: actual constraints, composite scope/owner/account/mode relations, append-only/binding guards and restricted runtime/vault/reporting/cleanup roles pass in both full runs. | Host authorization, independent tamper checkpoints and final schema/trigger sign-off remain with security/DB reviewer and later owners. |
+| T08 | Unchanged vault-exit.test.ts: two tests pass twice, including worker interruption, mixed-version inventory/CAS, encrypted four-table vault backup into a fresh PG16 cluster, historical key/context checks, independent durable test-authority revocations/nonces after restore. | Production authority provisioning/protection, whole-system/PITR restore, erasure suppression and RPO/RTO are not established. Vault/deployment/recovery owners retain those obligations; official PG16/review still required. |
+| T09 | initial-schema/migrations: independent concurrent installers, interrupted real DDL, advisory lock/role/catalog/checksum/grant and non-default schema assertions pass in both full runs. | Official container repetition, final schema/trigger review and release runtime matrix retain CI/DB/release owners. |
+
+## Disposition and remaining evidence gaps
+
+C1 is writer-reported corrected by the scoped test-only change and repeat native
+evidence, pending independent correction verification. No production defect or
+financial behavior change is claimed. Full source/schema/trigger disposition
+and Slice 1 sign-off remain independent decisions.
+
+- CI/reviewer: execute the exact correction head with working Testcontainers
+  PostgreSQL 16; no native substitute closes the blocked official integration gate.
+- Independent reviewer/DB owner: review both patch ranges, connection accounting,
+  bounded failure behavior, preserved assertions, current matrix and final schema/
+  trigger evidence. No writer self-approval.
+- Vault/security/deployment owners: the T08 authority remains synthetic test
+  infrastructure; approve and provision its real global nonce/revocation, trusted
+  evidence, audit/freshness and backup/fencing model before real use.
+- Later provider, delivery, browser, privacy and recovery owners retain their
+  scoped obligations. No whole-system restoration, live provider or release claim
+  follows from these tests. Other suites' cleanup is unchanged; future failures
+  outside this assignment must be recorded and assigned without suppression.
+
+**Stop for independent review. Do not publish, merge, deploy or begin Group 12.**
+
+---
+
+# Historical exit submission and Task 015 report (retained verbatim)
+
+# Slice 1 exit review — T02 and T08 evidence
+
+20 December 2026, Africa/Lagos. **Independent review required. Slice 1 is NOT
+approved. Task 016 / Group 12 remains on hold. No waiver is granted.**
+
+This section is the current exit-verification record. The Task 015 report below
+is preserved as dated historical evidence; its gate statuses and references to
+older review-archive logs are not claims about this run. Historical audit ratings
+in CONTROLS.md, PROVIDERS.md and SLICE-0-VERIFICATION.md are unchanged.
+
+## Current provenance and scope
+
+The supplied Group 12 ZIP passed every SHA256SUMS entry. Its offline pack restored
+commit `03a488d9b0a13fc8afdfa3ccc8ca7690076c11fe`, tree
+`965d74ee5222a87998c5789a00c23a57f3d8a518`; strict git fsck passed. START.md was used
+for integrity and restoration only. The user's explicit Slice 1 assignment
+supersedes its unreleased Task 016 assignment/branch. Work is isolated on
+`review/slice-1-exit`. Final head/tree, patch digest, paths and patch-application
+proof are recorded in HANDOFF.md and evidence/provenance.json in this review ZIP.
+There was no remote access or remote write, approval, publication, merge, provider
+execution or Task 016 implementation.
+
+Read AGENTS.md; CODE-COMMENTS.md; architecture, financial correctness, security,
+testing, incremental implementation, TDD and debugging skills; implementation
+routing and definition of done; RFC-001 F06/F08/F20 and schema, RFC-003 F03;
+RFC-006 keyring configuration; ACCEPTANCE.md; ROADMAP.md; relevant controls;
+OPERATIONS.md restoration requirements; and the existing Slice 1 report.
+
+Only two new integration suites, private crash/authority fixtures and this report
+change. All production source, existing tests, migration/grants, lockfile,
+manifests, shared harness, public exports, tooling and tracker remain unchanged.
+No confirmed production defect was exposed in T02/T08. No production fix is claimed.
+Initial failures were test/setup defects and are retained in the evidence:
+incorrect local Vitest path, prohibited Unix sockets, ambiguous SQL parameter
+casts, a wrong assumption that cleanup removes its expired deadline, and a Node
+strip-mode parameter property. The final tests correct those fixture issues;
+no existing assertion was weakened, removed or skipped to obtain a pass.
+
+## Current required gates
+
+Node 24.24.0, pnpm 11.25.0. Each command was run separately and sequentially;
+telemetry was disabled using process settings. Exact UTC start/end times, exit
+codes and complete output are in evidence/final-gates.json and final-*.log.
+The executable source/test bytes are those in the returned patch. This report and
+the private fixture README were finalized after execution; no executable bytes
+changed after these gates. Native equivalence hashes are recorded separately.
+
+| Required gate | Result | Evidence scope |
+| --- | --- | --- |
+| pnpm install --frozen-lockfile | Pass, exit 0 | Original lockfile and dependency versions. |
+| pnpm build | Pass, exit 0 | Six workspace builds. |
+| pnpm lint | Pass, exit 0 | ESLint, workspace TypeScript, source guards. |
+| pnpm architecture | Pass, exit 0 | Dependency rules, guards, 34 fixture checks. |
+| pnpm publint | Pass, exit 0 | Four publishable packages, strict checks. |
+| pnpm attw | Pass, exit 0 | Four packages, Node16 export profile. |
+| pnpm test:unit | Pass, exit 0 | 220 tests in 18 files. |
+| pnpm test:contracts | Pass, exit 0 | One existing offline contract. |
+| pnpm test:integration | BLOCKED, exit 1 | No working container runtime. Twelve suites fail setup; 201 tests skipped, zero database assertions executed by this official attempt. |
+
+No Docker/Podman executable or container socket is available. Testcontainers
+reports `Could not find a working container runtime strategy`. The supplied
+Group 11 integration note records prior main CI passing 195 PG16 tests at the
+frozen base. It does not close the container gate for this new test revision.
+
+## Supplemental real PostgreSQL 16 execution
+
+The pinned native package `@embedded-postgres/linux-x64@16.16.0-beta.19` reports
+PostgreSQL 16.16. It runs fresh clusters with fsync enabled, private temporary data
+directories and dynamic loopback TCP ports. Unix sockets are disabled because the
+platform prohibits creating them. Actual migrations and restricted roles are
+used. No SQL, transaction, lock or privilege behavior is mocked.
+
+Only startPostgres is adapted in a disposable copy. The candidate launcher is
+unchanged. The exact reproducible adapter is evidence/native-setup.py; 82 source
+and test TypeScript files were hash-compared with the candidate, excluding that
+launcher, in evidence/native-source-equivalence.json. Worker loaders match as
+well. No native binary or new dependency is committed or bundled.
+
+| Run | Actual outcome | Disposition |
+| --- | --- | --- |
+| native-final-focused.log | Exit 0; 6 tests pass in 2 files, no unhandled errors | Current T02/T08 supplemental evidence. |
+| native-final-full.log | Exit 1; all 201 assertions pass in 12 files, but 4 unhandled 57P01 errors | FAILED run. Do not equate assertion totals with a clean suite. |
+| native-settlement-diagnostic.log | Exit 0; 49 unchanged settlement tests, no unhandled errors | Diagnostic only; does not erase the full-run failure. |
+| native-pre-final-full.log | Exit 0; 201 tests, no unhandled errors | Earlier run before deterministic T02 seed expiry ordering; historical in this session. |
+
+The four errors are `terminating connection due to administrator command`,
+attributed by Vitest to the unchanged settlement.test.ts. The historical report
+already records the same Group 10 57P01 teardown signature. The isolated settlement
+rerun passed. A shutdown timing issue is suspected, not proven; no root-cause fix
+or clean final full-suite outcome is claimed. The separate harness owner must
+investigate and reviewers must obtain a clean full run without suppressing errors.
+Logs redact only transient PostgreSQL cancellation secretKey numbers.
+
+## T02 — actual interrupted credit commands
+
+Current status: **supplemental behavior verified; official PG16 container
+execution and independent disposition remain open**. F03's local-credit proof is
+now joint, rather than inferred from unrelated fixture effects and lot tests.
+
+`credit-exit.test.ts` adds four fixed vectors: grant 8 and spend 8 from lots of 3
+and 7, each with a worker killed before or immediately after real PostgreSQL
+COMMIT. The three-unit lot has an earlier expiry so UUID randomness cannot choose
+allocation order. The worker runs the actual command completion and credit
+services under the restricted runtime role. IPC identifies the SQL boundary;
+the parent observes command/posting visibility through a separate connection,
+sends SIGKILL and waits for process exit. Post-COMMIT no transaction-helper or
+caller response has been delivered. Pre-COMMIT work rolls back on connection loss.
+
+Each vector first reclaims the same durable command with a strictly greater
+generation. Old renew/release/completion attempts fail before stale work can run.
+Pre-COMMIT interruption requires another reclaim and then one completion;
+post-COMMIT interruption replays the durable outcome directly, without reopening
+completed work. The actual cleanup role/function evicts safe_response after its
+fixture deadline is advanced. Replay still returns the same resource/outcome and
+same command effect group. Changed amount conflicts, unauthorized replay fails,
+and stale release cannot alter completion. Grant has one +8 posting; spend has
+-3 and -5 in one group, leaving exactly 2. Every lot reconciles to immutable
+signed movements and remains nonnegative. Final logs show all four boundaries.
+
+Lease and cache deadlines are advanced in privileged fixture SQL instead of
+waiting 60 seconds / 48 hours. OS process interruption is real; a machine power
+failure, provider request, full SDK flow or 48-hour wall-clock outage is not claimed.
+
+## T08 — interrupted rotation and restored encrypted backup
+
+Current status: **supplemental scoped recovery verified; official container
+execution, production authority deployment and independent disposition remain
+open**. This is a vault backup drill, not the later T30/T32 recovery program.
+
+`vault-exit.test.ts` provisions four synthetic credentials. A separate Node worker
+reads, authenticates, rewraps and commits one row through the real credential-worker
+role, then is killed by SIGKILL at its IPC barrier. Inventory shows both required
+master versions. A successor reloads inventory, verifies already-current data,
+resumes another row and rejects a stale exact-tuple CAS.
+
+The test takes an actual repeatable-read logical backup of all four populated
+application tables in this dedicated vault fixture (projects, merchant accounts,
+credential versions, encrypted secrets). It wraps that snapshot as an authenticated
+encrypted file with a separate random backup key. It restores through real SQL
+into a second fresh PG16 cluster with the original installer, grants, FKs and
+triggers enabled. Master keys and independent authority files are absent from
+the backup. The backup SHA-256 and pre/post inventory are emitted in the log.
+Temporary backup bytes and recovery key are removed/wiped at test teardown;
+rerunning the test creates a fresh encrypted backup.
+
+Between backup and restore, the independently stored credential version is
+revoked and master 2 is marked compromised. Master 1 becomes explicitly approved
+for retired-key recovery. Authority files survive worker death and payment restore;
+a new authority object reads those decisions from disk without an in-memory cache.
+Re-adding an old approval does not override revocation. The restored database
+still says the old credential is current, but both credential-revoked and
+master-compromised uses fail. Compromised ciphertext cannot be rewrapped. Authorized
+historic rows under master 1 decrypt and move to active master 3. Removing a
+required historical key fails closed. Altering app/project/mode/provider/merchant/
+account/secret/purpose/credential version or master version cannot expose plaintext.
+Taking the authority offline denies use. Durable nonce burns from before the
+interruption/restore remain present; duplicate reservation after recreation and
+an uncertain discarded acknowledgement is rejected.
+
+The private fixture authority uses exclusive marker creation and file/directory
+fsync outside the payment backup. It is an executable synthetic deployment
+adapter for the existing contract, not a new default production service, approved
+multi-host authority or tamper-proof audit store. It is never exported by core.
+Production deployment must separately approve, provision and protect its global
+nonce store, independently surviving revocation data, trusted binding evidence,
+operator authorization/audit records, freshness/fencing and backup ownership.
+No production fallback is introduced. This run does not demonstrate pg_dump,
+physical/PITR restoration, a storage power cut, production KMS, provider-newer
+comparison, erasure suppression, measured RPO/RTO or automatic outbound resumption.
+
+## Current traceability and remaining review gaps
+
+| Changed paths | Rules/scenarios | Current evidence |
+| --- | --- | --- |
+| test/integration/credit-exit.test.ts; exit-fixtures/credit-worker.ts | RFC-003 F03; RFC-001 F06/F08; T02 | Four real process-death vectors, SQL visibility, scoped authorization, generation fences, actual cleanup, exact lot reconciliation. |
+| test/integration/vault-exit.test.ts; exit-fixtures/rotation-worker.ts and authority.ts | RFC-001 F20; RFC-006 configuration; T08 | Two tests: interrupted inventory/CAS, encrypted logical backup and fresh-cluster restore, independent surviving revocations, scoped authenticated use, durable nonce reservation. |
+| exit-fixtures/loader.mjs and README.md | F29; test process boundary | Private Node24 source loader, fixture boundary and explicit limitations. |
+| docs/verification/SLICE-1-VERIFICATION.md | F03/F20/F29; T02/T08 | Current record; historical report preserved below; no approval or altered audit rating. |
+
+1. CI/reviewer: run all nine gates on the returned revision with working
+   Testcontainers PostgreSQL 16. Native execution cannot close that gate.
+2. Settlement/harness owner: investigate the observed 57P01 teardown errors and
+   obtain a clean full run. Neither passing assertions nor a passing diagnostic
+   rerun waives the recorded failure.
+3. Vault/security/deployment owners: review and provision the independent
+   production authority and its failure/backup model. The durable fixture proves
+   the core contract under these controlled conditions; it does not install a
+   production authority or approve real credentials.
+4. Independent reviewer: inspect the exact patch, crash boundaries, role use,
+   authority isolation, backup scope, logs and evidence limits; issue separate
+   code and Slice 1 dispositions. Full provider/browser/privacy/DR/release controls
+   retain their later owners and are not closed by this verification.
+
+**Stop for independent review. No Slice 1 self-approval and no Task 016.**
+
+---
+
+# Historical Task 015 report (prior revision; retained verbatim)
+
 # Slice 1 verification candidate — independent review requested
 
 Date: 20 December 2026 (Africa/Lagos). Task 015 / RQXP-1H, Correction 01 only.

@@ -1,5 +1,6 @@
+import { EventEmitter } from "node:events";
 import { Pool } from "pg";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { parseConfig } from "../../src/foundation/config";
 import { RooqxError } from "../../src/foundation/errors";
 import { createDatabaseClientFromConfig, type DatabaseClient } from "../../src/infra/database/client";
@@ -10,9 +11,11 @@ import { balance, grant, history, publicBalance, reconcileLots, spend, type Cred
 import { assessConfirmedRefund, balanceAt, postPurchasedGrant, setPurchaseHold } from "../../src/domain/credits/purchase";
 import { install, provision, roles, insert } from "./initial-schema-fixtures";
 import { startPostgres, type PostgresHarness } from "./postgres";
+import { closeSuiteResources, trackPoolRemovals, type PoolRemovals } from "./pool-cleanup";
 
 let h: PostgresHarness;
 let pool: Pool;
+let removals: PoolRemovals | undefined;
 let db: DatabaseClient<DatabaseSchema>;
 let projectId: string;
 const schema = "rooqx_pay";
@@ -22,10 +25,11 @@ beforeAll(async () => {
   await install(h);
   projectId = (await h.client.query<{id: string}>(`select id from ${schema}.projects`)).rows[0]!.id;
   pool = new Pool({connectionString: h.databaseUrl, max: 32, options: `-c role=${roles.runtime}`});
+  removals = trackPoolRemovals(pool);
   expect((await pool.query("select current_user as role")).rows[0].role).toBe(roles.runtime);
   db = createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment: "test", deployment: "local", database: pool, schema}));
 });
-afterAll(async () => { await db?.close(); await pool?.end(); await h?.stop(); });
+afterAll(() => closeSuiteResources({ label: "credit-lots", database: db, pool, removals, harness: h }));
 
 async function transact<T>(fn: (tx: CreditTransaction) => Promise<T>): Promise<T> {
   const result = await runTransaction(db, fn);
@@ -283,3 +287,100 @@ test("F07: explicit 40% keep and 60% reverse, plus a one-unit assessment", async
   await reconcile(scope);
   await reconcile(scope2);
 });
+
+
+test("C1: delayed client removal completes before PostgreSQL stop", async () => {
+  vi.useFakeTimers();
+  const events = new EventEmitter();
+  const tracker = trackPoolRemovals(events);
+  const client = {};
+  events.emit("connect", client);
+  let stopped = false;
+  try {
+    const closing = closeSuiteResources({ label: "delayed-probe", removals: tracker,
+      pool: { async end() {} }, harness: { async stop() { stopped = true; } } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopped).toBe(false);
+    expect(tracker.snapshot()).toEqual({ connected: 1, removed: 0, outstanding: 1 });
+    events.emit("remove", client);
+    await closing;
+    expect(stopped).toBe(true);
+    expect(tracker.snapshot()).toEqual({ connected: 1, removed: 1, outstanding: 0 });
+    expect(events.listenerCount("connect") + events.listenerCount("remove")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { tracker.dispose(); vi.useRealTimers(); }
+});
+
+test.each([1, 2])("C1: %i removals completed before pool.end are already accounted for", async (alreadyRemoved) => {
+  const events = new EventEmitter();
+  const tracker = trackPoolRemovals(events);
+  const early = {}, late = {};
+  events.emit("connect", early); events.emit("connect", late);
+  events.emit("remove", early);
+  if (alreadyRemoved === 2) events.emit("remove", late);
+  expect(tracker.snapshot()).toEqual({ connected: 2, removed: alreadyRemoved, outstanding: 2 - alreadyRemoved });
+  await closeSuiteResources({ label: "earlier-probe", removals: tracker,
+    pool: { async end() { events.emit("remove", late); } },
+    harness: { async stop() { expect(tracker.snapshot().outstanding).toBe(0); } } });
+  expect(tracker.snapshot()).toEqual({ connected: 2, removed: 2, outstanding: 0 });
+  expect(events.listenerCount("connect") + events.listenerCount("remove")).toBe(0);
+});
+
+test("C1: a leaked checkout bounds pool.end and removal wait, then still stops the harness", async () => {
+  vi.useFakeTimers();
+  const events = new EventEmitter();
+  const tracker = trackPoolRemovals(events);
+  events.emit("connect", {});
+  const attempted: string[] = [];
+  try {
+    const closing = closeSuiteResources({ label: "leak-probe", removals: tracker,
+      database: { async close() { attempted.push("database"); } },
+      pool: { end() { attempted.push("pool"); return new Promise(() => {}); } },
+      harness: { async stop() { attempted.push("harness"); } } }, 10);
+    const outcome = closing.catch((error: AggregateError) => error);
+    await vi.runAllTimersAsync();
+    const error = await outcome;
+    expect(error).toBeInstanceOf(AggregateError);
+    if (!(error instanceof AggregateError)) throw new Error("Expected cleanup rejection");
+    expect(error.errors.map((e: Error) => e.message)).toEqual([
+      "Cleanup timed out: pool.end", "Cleanup timed out: client removals"
+    ]);
+    expect(attempted).toEqual(["database", "pool", "harness"]);
+    expect(tracker.snapshot().outstanding).toBe(1);
+    expect(events.listenerCount("connect") + events.listenerCount("remove")).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { tracker.dispose(); vi.useRealTimers(); }
+});
+
+test("C1: wrapper, pool and harness errors are all retained without skipping cleanup", async () => {
+  const events = new EventEmitter();
+  const tracker = trackPoolRemovals(events);
+  const attempted: string[] = [];
+  const wrapperError = new Error("synthetic wrapper cleanup");
+  const poolError = new Error("synthetic pool cleanup");
+  const harnessError = new Error("synthetic harness cleanup");
+  const error = await closeSuiteResources({ label: "errors-probe", removals: tracker,
+    database: { close() { attempted.push("database"); throw wrapperError; } },
+    pool: { end() { attempted.push("pool"); throw poolError; } },
+    harness: { stop() { attempted.push("harness"); throw harnessError; } }
+  }).catch((failure: AggregateError) => failure);
+  expect(error).toBeInstanceOf(AggregateError);
+  if (!(error instanceof AggregateError)) throw new Error("Expected cleanup rejection");
+  expect(error.errors).toEqual([wrapperError, poolError, harnessError]);
+  expect(attempted).toEqual(["database", "pool", "harness"]);
+  expect(events.listenerCount("connect") + events.listenerCount("remove")).toBe(0);
+});
+
+for (const stage of ["before-harness", "after-harness", "after-pool"] as const) {
+  test(`C1: partial setup failure ${stage} still closes every acquired resource`, async () => {
+    const attempted: string[] = [];
+    const events = new EventEmitter();
+    const tracker = stage === "after-pool" ? trackPoolRemovals(events) : undefined;
+    await closeSuiteResources({ label: `partial-${stage}`, removals: tracker,
+      harness: stage === "before-harness" ? undefined : { async stop() { attempted.push("harness"); } },
+      pool: stage !== "after-pool" ? undefined : { async end() { attempted.push("pool"); } }
+    });
+    expect(attempted).toEqual(stage === "before-harness" ? [] : stage === "after-harness" ? ["harness"] : ["pool", "harness"]);
+    expect(events.listenerCount("connect") + events.listenerCount("remove")).toBe(0);
+  });
+}
