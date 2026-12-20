@@ -14,10 +14,12 @@ import { settleObservation, type VerifiedObservation } from "../../src/domain/se
 import { claimCommand, completeLocalCommand, type CommandRequest, type CommandChecks } from "../../src/orchestration/idempotency/commands";
 import { install, provision, roles, insert } from "./initial-schema-fixtures";
 import { startPostgres, type PostgresHarness } from "./postgres";
+import { closeSuiteResources, trackPoolRemovals, type PoolRemovals } from "./pool-cleanup";
 
 const schema = "settlement_test";
 let h: PostgresHarness;
 let pool: Pool;
+let removals: PoolRemovals | undefined;
 let db: DatabaseClient<DatabaseSchema>;
 let projectId: string;
 beforeAll(async () => {
@@ -26,10 +28,11 @@ beforeAll(async () => {
   await install(h, schema);
   projectId = (await h.client.query<{id: string}>(`select id from ${schema}.projects`)).rows[0]!.id;
   pool = new Pool({connectionString: h.databaseUrl, max: 32, options: `-c role=${roles.runtime}`});
+  removals = trackPoolRemovals(pool);
   expect((await pool.query("select current_user as role")).rows[0].role).toBe(roles.runtime);
   db = createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment: "test", deployment: "local", database: pool, schema}));
 });
-afterAll(async () => { await db?.close(); await pool?.end(); await h?.stop(); });
+afterAll(() => closeSuiteResources({ label: "settlement", database: db, pool, removals, harness: h }));
 
 async function transact<T>(work: (tx: CheckoutTx) => Promise<T>): Promise<T> {
   const result = await runTransaction(db, work);
