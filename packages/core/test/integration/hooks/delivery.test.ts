@@ -423,3 +423,203 @@ test("T17 interruption after host commit allows an expired claim to recover one 
   expect((await h.client.query("select * from host_effects where delivery_key=$1", [hook.delivery_key])).rowCount).toBe(1);
   expect((await counts(f)).outbox[0]!.state).toBe("delivered");
 });
+
+test("T17 lost queue signal after committed settlement recovers one host effect with the original identity", async () => {
+  const f = await fixture(), a = await start(f), fact = await capture(f, a);
+  const committed = await runTransaction(db, async tx => {
+    const result = await settleObservation(tx, a.claim, fact, policy);
+    const row = await tx.db.selectFrom("hook_deliveries").select("delivery_key")
+      .where("project_id", "=", projectId).where("environment", "=", "test")
+      .where("receipt_id", "=", result.receiptId).executeTakeFirstOrThrow();
+    return {projectId, environment: "test" as const, deliveryKey: row.delivery_key};
+  });
+  expect(committed.status).toBe("committed");
+  const hook = (await counts(f)).outbox[0]!;
+  const {signalCommittedHook} = await import("../../../src/orchestration/hooks");
+  expect(await signalCommittedHook(committed,
+    async () => { throw new Error("synthetic Redis unavailable"); })).toBe("unavailable");
+  expect((await counts(f)).outbox[0]!.state).toBe("pending");
+  const handler = async (d: HookDelivery) => {
+    expect(d.receiptId).toBe(hook.receipt_id);
+    const host = await h.connect();
+    try {
+      await host.query("begin");
+      const r = await host.query("insert into host_receipts values ($1,$2) on conflict do nothing returning delivery_key",
+        [d.deliveryKey, d.eventKey]);
+      if (r.rowCount === 1) await host.query("insert into host_effects values ($1)", [d.deliveryKey]);
+      await host.query("commit");
+    } catch (err) { await host.query("rollback"); throw err; }
+    finally { await h.close(host); }
+  };
+  const handlers = new Map([[policy.destination, handler]]);
+  expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+  expect((await pollHooks(db, options(), handlers)).claimed).toBe(0);
+  expect((await h.client.query("select * from host_effects where delivery_key=$1", [hook.delivery_key])).rowCount).toBe(1);
+});
+
+test("T17 targeted worker and poller race without claiming another job; pause retains backlog", async () => {
+  const first = await settled(), second = await settled();
+  const seen: string[] = [];
+  const entered = latch(), release = latch();
+  const handlers = new Map([[policy.destination, async (d: HookDelivery) => {
+    seen.push(d.deliveryKey);
+    if (d.deliveryKey === second.hook.delivery_key) { entered.resolve(); await release.promise; }
+  }]]);
+  const target = {...options(), deliveryKey: second.hook.delivery_key};
+  expect((await pollHooks(db, {...target, paused: true}, handlers)).claimed).toBe(0);
+  expect((await pollHooks(db, {...options(), paused: true}, handlers)).claimed).toBe(0);
+  expect((await pollHooks(db, {...target, environment: "live"}, handlers)).claimed).toBe(0);
+  expect((await pollHooks(db, {...target, projectId: id()}, handlers)).claimed).toBe(0);
+  const worker = pollHooks(db, target, handlers);
+  try {
+    await entered.promise;
+    expect((await pollHooks(db, target, handlers)).claimed).toBe(0);
+    expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+    expect((await counts(first.f)).outbox[0]!.state).toBe("delivered");
+  } finally { release.resolve(); }
+  expect((await worker).delivered).toBe(1);
+  expect((await pollHooks(db, target, handlers)).claimed).toBe(0);
+  expect(seen).toEqual([second.hook.delivery_key, first.hook.delivery_key]);
+});
+
+/** Optional real-peer proof uses a fresh loopback Redis child, never a host REDIS_URL. */
+async function isolatedRedis() {
+  const {createServer} = await import("node:net");
+  const {spawn} = await import("node:child_process");
+  const {mkdtemp, rm} = await import("node:fs/promises");
+  const {tmpdir} = await import("node:os");
+  const {join} = await import("node:path");
+  const root = await mkdtemp(join(tmpdir(), "rqxp-redis-"));
+  const socket = createServer();
+  await new Promise<void>((resolve, reject) => socket.once("error", reject).listen(0, "127.0.0.1", resolve));
+  const address = socket.address();
+  if (!address || typeof address === "string") throw new Error("Redis port allocation failed");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => socket.close(err => err ? reject(err) : resolve()));
+  let child: ReturnType<typeof spawn> | undefined;
+  let ended: Promise<void> | undefined;
+  const stop = async () => {
+    if (!child) return;
+    child.kill("SIGTERM");
+    await ended;
+    child = undefined;
+  };
+  const start = async () => {
+    child = spawn("redis-server", ["--bind", "127.0.0.1", "--port", String(port), "--save", "",
+      "--appendonly", "no", "--dir", root, "--maxmemory-policy", "noeviction"], {stdio: ["ignore", "pipe", "ignore"]});
+    let failure: Error | undefined;
+    ended = new Promise(resolve => {
+      child!.once("error", e => {failure = e; resolve();});
+      child!.once("exit", () => resolve());
+    });
+    let ready = false;
+    let buffer = "";
+    child.stdout!.on("data", (chunk: Buffer) => {
+      buffer = (buffer + chunk.toString()).slice(-4096);
+      if (buffer.includes("Ready to accept connections")) ready = true;
+    });
+    await waitFor(async () => {
+      if (failure || child!.exitCode !== null) throw new Error("Disposable Redis failed to start");
+      return ready;
+    });
+  };
+  try { await start(); }
+  catch (err) { await stop(); await rm(root,{recursive:true,force:true}); throw err; }
+  return {url: `redis://127.0.0.1:${port}`, start, stop,
+    async close() { try {await stop();} finally {await rm(root,{recursive:true,force:true});} }};
+}
+
+test.runIf(process.env.RQXP_REAL_BULLMQ === "1")("T17 real BullMQ hints race polling, survive Redis outage and leave PostgreSQL authoritative", async () => {
+  const {bullmq} = await import("../../../src/infra/queue/bullmq");
+  const entered = latch(), release = latch();
+  const first = await settled();
+  const redis = await isolatedRedis();
+  const seen: string[] = [];
+  let hold = true;
+  let paused = false;
+  const pausedDispatch = latch();
+  const handlers = new Map([[policy.destination, async (d: HookDelivery) => {
+    seen.push(d.deliveryKey);
+    const host = await h.connect();
+    try {
+      await host.query("begin");
+      const r = await host.query("insert into host_receipts values ($1,$2) on conflict do nothing returning delivery_key",
+        [d.deliveryKey, d.eventKey]);
+      if (r.rowCount === 1) await host.query("insert into host_effects values ($1)", [d.deliveryKey]);
+      await host.query("commit");
+    } catch (err) { await host.query("rollback"); throw err; }
+    finally { await h.close(host); }
+    if (hold) { hold = false; entered.resolve(); await release.promise; }
+  }]]);
+  const adapter = bullmq({enabled: true, projectId, environment: "test", redisUrl: redis.url,
+    dispatch: async (signal, deadline, abort) => {
+      const wasPaused = paused;
+      const result = await pollHooks(db, {...signal, deadline, signal: abort, limit: 1, paused: wasPaused}, handlers);
+      if (wasPaused) pausedDispatch.resolve();
+      return result;
+    }});
+  const signal = (hook: typeof first.hook) => ({projectId, environment: "test" as const, deliveryKey: hook.delivery_key});
+  try {
+    expect(await adapter.start()).toBe("started");
+    // Redis startup is asynchronous. Retry only hints; PostgreSQL remains the authority.
+    await waitFor(async () => await adapter.enqueue(signal(first.hook)) === "queued");
+    await entered.promise;
+    expect((await pollHooks(db, options(), handlers)).claimed).toBe(0);
+    expect((await counts(first.f)).outbox[0]!.state).toBe("claimed");
+    // Inject a lost ACK by expiring the lease after the host transaction committed.
+    await expire(first.hook.id);
+    expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+    release.resolve();
+    await waitFor(async () => await adapter.enqueue(signal(first.hook)) === "queued");
+    await redis.stop();
+    const second = await settled();
+    expect(await adapter.enqueue(signal(second.hook))).toBe("unavailable");
+    expect((await pollHooks(db, options(), handlers)).delivered).toBe(1);
+    expect((await counts(second.f)).outbox[0]!.state).toBe("delivered");
+    await redis.start();
+    paused = true;
+    const third = await settled();
+    await waitFor(async () => await adapter.enqueue(signal(third.hook)) === "queued");
+    await pausedDispatch.promise;
+    expect((await pollHooks(db, {...options(), paused}, handlers)).claimed).toBe(0);
+    expect((await counts(third.f)).outbox[0]!.state).toBe("pending");
+    expect(seen).not.toContain(third.hook.delivery_key);
+    paused = false;
+    await waitFor(async () => await adapter.enqueue(signal(third.hook)) === "queued");
+    await waitFor(async () => (await counts(third.f)).outbox[0]!.state === "delivered");
+    for (const item of [first, second, third]) {
+      expect((await h.client.query("select * from host_effects where delivery_key=$1", [item.hook.delivery_key])).rowCount).toBe(1);
+      expect((await counts(item.f)).outbox[0]!.receipt_id).toBe(item.hook.receipt_id);
+    }
+    expect(seen.filter(key => key === first.hook.delivery_key)).toHaveLength(2);
+    // Shutdown while disconnected must release both the worker and producer connections.
+    await redis.stop();
+    const closingAt = Date.now();
+    await adapter.close();
+    expect(Date.now() - closingAt).toBeLessThan(12000);
+  } finally {release.resolve(); await adapter.close(); await redis.close();}
+});
+
+test("T17 targeted retries honor PostgreSQL due time, dead-letter state and audited replay", async () => {
+  const {hook, f} = await settled();
+  const target = {...options(), deliveryKey: hook.delivery_key};
+  const failure = new Map([[policy.destination, async () => {throw new Error("synthetic callback failure");}]]);
+  expect((await pollHooks(db, target, failure)).failed).toBe(1);
+  expect((await pollHooks(db, target, failure)).claimed).toBe(0);
+  for (let attempt = 2; attempt <= 5; attempt++) {
+    await due(hook.id);
+    await pollHooks(db, target, failure);
+  }
+  expect((await counts(f)).outbox[0]).toMatchObject({state: "dead_letter", attempts: 5});
+  expect((await pollHooks(db, target, failure)).claimed).toBe(0);
+  expect(await replayHook(db, {...target, actorRef: "synthetic-operator", correlationId: id()})).toBe(true);
+  let invoked = 0;
+  const handlers = new Map([[policy.destination, async (d: HookDelivery) => {
+    invoked++;
+    expect(d.deliveryKey).toBe(hook.delivery_key);
+    expect(d.receiptId).toBe(hook.receipt_id);
+  }]]);
+  expect((await pollHooks(db, target, handlers)).delivered).toBe(1);
+  expect((await pollHooks(db, options(), handlers)).claimed).toBe(0);
+  expect(invoked).toBe(1);
+});
