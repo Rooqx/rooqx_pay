@@ -4,3 +4,6 @@ export { persistPlanRevision, readPlanRevision, readSubscriberPlan, type PlanRev
 export { bindBillingOccurrence, bindBillingAttempt, type BillingTarget, type VerifiedBillingFact, type BillingOccurrence } from "./billing";
 export { reconcileBillingCollection, type CollectionResult } from "./collection";
 export { settleBillingAttempt } from "./settle-bill";
+export { startTrial, confirmCardFirstTrial, type TrialStart, type TrialDuration } from "./trials";
+export { extendTrial, type TrialExtension, type NativeExtensionServices, type NativeExtensionTarget } from "./extend-trial";
+export { recoverTrialFirstCollection, type TrialCollectionEvidence } from "./trial-collection";

@@ -70,9 +70,24 @@ export async function readPlanRevision(tx: CheckoutTx, scope: CustomerScope, acc
 export async function readSubscriberPlan(tx: CheckoutTx, owner: CustomerRef, subscriptionId: string): Promise<PlanRevision> {
   for (const id of [owner.projectId, owner.customerId, subscriptionId]) assertUuidV7(id);
   if (owner.environment !== "test" && owner.environment !== "live") invalid();
-  const row = await tx.db.selectFrom("subscriptions").select(["account_id", "plan_key", "plan_revision_id"])
+  const row = await tx.db.selectFrom("subscriptions").select(["account_id", "plan_key", "plan_revision_id", "paid_from", "paid_through"])
     .where("project_id", "=", owner.projectId).where("environment", "=", owner.environment)
     .where("customer_id", "=", owner.customerId).where("id", "=", subscriptionId).executeTakeFirst();
   if (!row || row.account_id === null || row.plan_revision_id === null) invalid();
+  if (row.paid_from && row.paid_through) {
+    // A period-boundary conversion selects the receipt's approved revision without
+    // rewriting the subscription's historical provider binding.
+    const selected = await tx.db.selectFrom("billing_occurrences as b")
+      .innerJoin("purchase_receipts as r", join => join.onRef("r.project_id", "=", "b.project_id")
+        .onRef("r.environment", "=", "b.environment").onRef("r.order_id", "=", "b.order_id")
+        .onRef("r.customer_id", "=", "b.customer_id"))
+      .select("b.plan_revision_id").where("b.project_id", "=", owner.projectId).where("b.environment", "=", owner.environment)
+      .where("b.customer_id", "=", owner.customerId).where("b.subscription_id", "=", subscriptionId)
+      .where("b.account_id", "=", row.account_id).where("b.plan_key", "=", row.plan_key)
+      .where("b.period_start", "=", row.paid_from).where("b.period_end", "=", row.paid_through)
+      .where("b.collection_state", "=", "paid").limit(2).execute();
+    if (selected.length > 1) invalid();
+    if (selected[0]) return readPlanRevision(tx, owner, row.account_id, row.plan_key, selected[0].plan_revision_id);
+  }
   return readPlanRevision(tx, owner, row.account_id, row.plan_key, row.plan_revision_id);
 }

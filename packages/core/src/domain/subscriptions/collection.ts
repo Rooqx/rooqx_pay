@@ -45,6 +45,15 @@ export async function reconcileBillingCollection(tx: CheckoutTx, input: OrderSco
     .where("p.capture_id", "is not", null).where("p.captured_at", "is not", null)
     .orderBy("p.id").execute();
   const own = captures.filter(p => p.occurrence_id === bill.id);
+  const winningBills = new Set<string>();
+  // An explicit trial conversion can use a pre-existing checkout attempt. Its immutable
+  // occurrence link is absent, but the receipt still identifies the selected bill by order.
+  const receipts = await tx.db.selectFrom("purchase_receipts").select(["order_id", "payment_id"])
+    .where("project_id", "=", scope.projectId).where("environment", "=", scope.environment)
+    .where("customer_id", "=", scope.customerId).where("order_id", "in", bills.map(b => b.order_id)).execute();
+  for (const bill of bills) {
+    if (receipts.some(receipt => receipt.order_id === bill.order_id)) winningBills.add(bill.id);
+  }
   const bad = new Set<string>();
   for (const p of captures) {
     const b = bills.find(b => b.id === p.occurrence_id)!;
@@ -59,7 +68,7 @@ export async function reconcileBillingCollection(tx: CheckoutTx, input: OrderSco
   if (review && own.length > 0) {
     // Both sides of a conflict stay accountable. Use the existing supported discrepancy kind,
     // with a separate deterministic case key so replay does not create another exception.
-    const affected = overlapping ? captures : own;
+    const affected = (overlapping ? captures : own).filter(p => !receipts.some(receipt => receipt.payment_id === p.id));
     const now = await tx.readClockTimestamp();
     for (const p of affected) {
       const key = "billing-period:" + p.id;
@@ -76,11 +85,13 @@ export async function reconcileBillingCollection(tx: CheckoutTx, input: OrderSco
       caseIds.push(row.id);
     }
     for (const id of [...new Set(affected.map(p => p.occurrence_id!))].sort()) {
-      await tx.db.updateTable("billing_occurrences").set({collection_state: "review"}).where("id", "=", id).execute();
+      if (!winningBills.has(id)) await tx.db.updateTable("billing_occurrences")
+        .set({collection_state: "review"}).where("id", "=", id).execute();
     }
   }
   let state: CollectionResult["state"];
-  if (review) state = "review";
+  if (winningBills.has(bill.id) && bill.collection_state === "paid") state = "paid";
+  else if (review) state = "review";
   else if (own.length === 1) state = "paid";
   else if (bill.collection_state === "pending" || bill.collection_state === "failed" || bill.collection_state === "awaiting_capture") state = bill.collection_state;
   else throw new RooqxError("VALIDATION_ERROR");

@@ -125,6 +125,15 @@ test("F14 Checkout persists Session but paid redirect alone is never collection;
   expect(new Headers(init.headers).get("Stripe-Version")).toBe(scope.apiVersion);
   expect(new URLSearchParams(init.body as string).get("payment_intent_data[metadata][reference]")).toBe(paymentRef);
 });
+test("T20 a no-payment-required Checkout Session alone proves neither trial nor collection", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({...checkoutFixture, mode: "subscription",
+    payment_status: "no_payment_required", amount_total: 0})));
+  const result = await paymentAdapter().verifyPayment({...checkout, operation: "verifyPayment",
+    resourceId: checkoutFixture.id, plan: {revision: "rev_synthetic", amount}});
+  expect(result.observations[0]).toMatchObject({outcome: "pending", ids: {session: checkoutFixture.id}});
+  expect(result.billingFacts).toBeUndefined();
+});
+
 test("F14 async verification requires captured PaymentIntent and Charge; foreign-currency fee stays separate", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json(intentFixture)));
   const result = await paymentAdapter().verifyPayment({ ...checkout, operation: "verifyPayment", resourceId: "pi_synthetic" });
