@@ -569,13 +569,16 @@ test("T12: Paystack durable authorization allows one committed send and only rec
     purpose:"api",version:1,source:"environment",activated_at:new Date()});
   const claim = await transact(tx => claimRefund(tx, f, refund.id));
   const binding = {projectId,environment:"test",accountId:refund.account_id,provider:"paystack",merchantRef:"123"} as const;
-  const request = {provider:"paystack",merchantRef:"123",environment:"test",apiVersion:"v1",reference:refund.provider_ref,
+  const request = {provider:"paystack",merchantRef:"123",environment:"test",apiVersion:API_VERSION,reference:refund.provider_ref,
     operation:"createRefund",region:"NG",method:"card",amount:{kind:"canonical_money",amountMinor:60n,currency:"USD"},
     operationId:refund.id,originalChargeId:claim.captureId,requestDigest:"a".repeat(64)} as const;
   const budget = {integrationId:"123",credentialVersion:1,deadlineMs:Date.now()+10_000};
   const consume = paystackDispatchConsumer(db,binding);
   expect(await consume(request,budget)).toEqual({decision:"denied"});
+  await expect(transact(tx=>approvePaystackDispatch(tx,binding,{...request,region:"US"},budget,claim.lease!))).rejects.toThrow();
   await transact(tx => approvePaystackDispatch(tx,binding,request,budget,claim.lease!));
+  expect(await consume({...request,method:"bank_transfer"},budget)).toEqual({decision:"denied"});
+  expect(await consume({...request,apiVersion:"vNext"},budget)).toEqual({decision:"denied"});
   const decisions = await Promise.all([consume(request,budget),paystackDispatchConsumer(db,binding)(request,budget)]);
   expect(decisions.map(d=>d.decision).sort()).toEqual(["dispatch","recover"]);
   await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`, [refund.id]);
@@ -627,7 +630,7 @@ test("T12 a later observation generation cannot mint an approval for an earlier 
   await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
   const observed=await transact(tx=>claimRefund(tx,f,r.id,"observe"));
   const binding={projectId,environment:"test",accountId:r.account_id,provider:"paystack",merchantRef:"125"} as const;
-  const request={provider:"paystack",merchantRef:"125",environment:"test",apiVersion:"v1",reference:r.provider_ref,
+  const request={provider:"paystack",merchantRef:"125",environment:"test",apiVersion:API_VERSION,reference:r.provider_ref,
     operation:"createRefund",region:"NG",method:"card",amount:{kind:"canonical_money",amountMinor:60n,currency:"USD"},
     operationId:r.id,originalChargeId:observed.captureId,requestDigest:"a".repeat(64)} as const;
   await expect(transact(tx=>approvePaystackDispatch(tx,binding,request,{integrationId:"125",credentialVersion:1,
