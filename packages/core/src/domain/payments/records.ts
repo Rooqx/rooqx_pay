@@ -62,11 +62,27 @@ export async function remoteIdentityConflict(tx: CheckoutTx, attempt: Attempt, i
   for (const key of keys) await sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(tx.db);
   for (const [column, value] of known) {
     if (attempt[column] !== null && attempt[column] !== value) return true;
-    const other = await tx.db.selectFrom("provider_transactions").select("id")
+    const others = await tx.db.selectFrom("provider_transactions").select(["id", "customer_id", "occurrence_id"])
       .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
       .where("account_id", "=", attempt.account_id).where(column, "=", value)
-      .where("id", "!=", attempt.id).executeTakeFirst();
-    if (other) return true;
+      .where("id", "!=", attempt.id).execute();
+    if (others.length === 0) continue;
+    // A recurring subscription item (e.g. Stripe si_...) repeats across renewals and retry attempts
+    // of the same subscription. Reject sharing across checkout sessions, customers, or subscriptions.
+    if (column !== "remote_item_id" || attempt.occurrence_id === null) return true;
+    const ownOcc = await tx.db.selectFrom("billing_occurrences").select("subscription_id")
+      .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
+      .where("customer_id", "=", attempt.customer_id).where("account_id", "=", attempt.account_id)
+      .where("id", "=", attempt.occurrence_id).executeTakeFirst();
+    if (!ownOcc) return true;
+    for (const other of others) {
+      if (other.customer_id !== attempt.customer_id || other.occurrence_id === null) return true;
+      const otherOcc = await tx.db.selectFrom("billing_occurrences").select("subscription_id")
+        .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
+        .where("customer_id", "=", other.customer_id).where("account_id", "=", attempt.account_id)
+        .where("id", "=", other.occurrence_id).executeTakeFirst();
+      if (!otherOcc || otherOcc.subscription_id !== ownOcc.subscription_id) return true;
+    }
   }
   return false;
 }

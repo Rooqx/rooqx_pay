@@ -1,4 +1,6 @@
+import type { Selectable } from "kysely";
 import { RooqxError } from "../../foundation/errors";
+import type { SubscriptionsTable } from "../../infra/database/schema";
 import { correlateObservation, type BillingFact, type Observation } from "../../infra/providers/contract";
 import { STRIPE_API_VERSION } from "../../infra/providers/stripe";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
@@ -181,4 +183,33 @@ export async function confirmCardFirstTrial(tx: CheckoutTx, request: {owner: Tri
   await recordTrialEvent(tx, owner, sub.id, {key: eventKey, kind: "trial_started", source: "lookup", at: now, correlationId,
     destination: terms.destination, facts: {planRevisionId: plan.id, start: start.toISOString(), end: terms.originalEnd.toISOString()}});
   return sub.id;
+}
+
+/** Resolves the single expected recurring provider item ID bound to this subscription, if known. */
+export async function resolveExpectedItemId(
+  tx: CheckoutTx,
+  sub: Selectable<SubscriptionsTable>,
+): Promise<string | undefined> {
+  const terms = sub.trial_terms;
+  if (terms && typeof terms === "object" && !Array.isArray(terms) && terms.version === 1 && terms.kind === "card-first") {
+    return readNativeTrial(terms).itemId;
+  }
+  const prior = await tx.db
+    .selectFrom("provider_transactions as a")
+    .innerJoin("billing_occurrences as b", (join) =>
+      join
+        .onRef("b.project_id", "=", "a.project_id")
+        .onRef("b.environment", "=", "a.environment")
+        .onRef("b.id", "=", "a.occurrence_id"),
+    )
+    .select("a.remote_item_id")
+    .where("a.project_id", "=", sub.project_id)
+    .where("a.environment", "=", sub.environment)
+    .where("a.customer_id", "=", sub.customer_id)
+    .where("a.account_id", "=", sub.account_id!)
+    .where("b.subscription_id", "=", sub.id)
+    .where("a.remote_item_id", "is not", null)
+    .orderBy("a.created_at", "desc")
+    .executeTakeFirst();
+  return prior?.remote_item_id ?? undefined;
 }

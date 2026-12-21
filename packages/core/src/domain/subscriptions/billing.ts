@@ -5,7 +5,7 @@ import type { BillingOccurrencesTable } from "../../infra/database/schema";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
 import { sameBinding, type MerchantBinding } from "../../infra/vault/eligibility";
 import { invalid, lockOrder, readRevision, scopeColumns, validateStoredRevision, type CheckoutTx, type OrderScope } from "../checkout/orders";
-import { readPlanRevision, type PlanRevision } from "./plans";
+import { readPlanRevision, readSubscriberPlan, type PlanRevision } from "./plans";
 import { assertPeriodBoundaryChange, opaqueIdentity, snapshotPeriod } from "./terms";
 import { preparePayment } from "../payments/records";
 
@@ -97,11 +97,13 @@ export async function bindBillingOccurrence(tx: CheckoutTx, input: BillingTarget
     .where("id", "=", target.subscriptionId).where("account_id", "=", accountId).executeTakeFirst();
   if (!sub || sub.plan_key !== plan.planKey || sub.remote_id !== fact.remoteSubscriptionId ||
       sub.plan_revision_id === null) invalid();
-  const changed = sub.plan_revision_id !== plan.id;
+  // Compare against the active paid revision (grandfathered after a conversion upgrade),
+  // not the historical provider binding, so legitimate renewals stay on approved terms.
+  const active = await readSubscriberPlan(tx, target, sub.id);
+  const changed = active.id !== plan.id;
   if (changed) {
     if (target.changePolicy !== "period_boundary") invalid();
-    const bound = await readPlanRevision(tx, target, accountId, sub.plan_key, sub.plan_revision_id);
-    if (plan.revision <= bound.revision) invalid();
+    if (plan.revision <= active.revision) invalid();
   }
   return storeBillingOccurrence(tx, target, fact, plan.planKey, changed);
 }

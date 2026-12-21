@@ -10,11 +10,15 @@ import { hasReceipt, invalid, lockCheckout, lockOrder, readRevision, scopeColumn
 import { appendFact, lockAttemptPayments, preparePayment, captureIdentityConflict, remoteIdentityConflict, newRemoteBindings, type Attempt, type Payment } from "../payments/records";
 
 import { requireMatchingTerms } from "../subscriptions/billing";
-import { readPlanRevision } from "../subscriptions/plans";
+import { readPlanRevision, readSubscriberPlan } from "../subscriptions/plans";
 import type { BillingTarget } from "../subscriptions/billing";
 import { activateTrial, prepareTrialSettlement, trialCanActivate, trialSettlementIdentity,
   type TrialConversionEvidence, type TrialSettlement } from "./trial";
 export type { TrialConversionEvidence } from "./trial";
+import { activateRenewal, prepareRenewalSettlement, readRenewalAdoption, renewalCanActivate,
+  renewalSettlementIdentity, RENEWAL_ADOPTION_PREFIX,
+  type RenewalSettlement, type RenewalSettlementEvidence } from "./renewal";
+export type { RenewalSettlementEvidence } from "./renewal";
 import { lockCoveragePlaceholder, readTrialAdoption, TRIAL_ADOPTION_PREFIX } from "./trial-adoption";
 
 import type { CaptureTarget, ObservationTarget, OccurrenceObservationTarget, SettlementPolicy,
@@ -37,7 +41,8 @@ function snapshotObservation(input: VerifiedObservation): VerifiedObservation {
 }
 
 async function replayFact(tx: CheckoutTx, attempt: Attempt, payments: Payment[], target: CaptureTarget,
-  binding: MerchantBinding, providerKey: string, digest: string, effectiveKey: string, localMerchant: boolean, conversion?: TrialSettlement): Promise<SettlementResult | undefined> {
+  binding: MerchantBinding, providerKey: string, digest: string, effectiveKey: string, localMerchant: boolean,
+  conversion?: TrialSettlement, renewal?: RenewalSettlement): Promise<SettlementResult | undefined> {
   const reviewKeys = REVIEW_REASONS.map(reason => reviewFactKey(target, reason, binding, providerKey));
   const rows = await tx.db.selectFrom("payment_events").select(["payment_id", "facts", "fact_key"])
     .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
@@ -45,10 +50,17 @@ async function replayFact(tx: CheckoutTx, attempt: Attempt, payments: Payment[],
     .where("fact_key", "in", localMerchant ? [providerKey, ...reviewKeys] : reviewKeys).execute();
   const exact = (row: typeof rows[number] | undefined) => {
     if (!row || !payments.some(p => p.id === row.payment_id)) return undefined;
-    const data = row.facts as unknown as {digest?: string; result?: SettlementResult; conversion?: Record<string, unknown>};
+    const data = row.facts as unknown as {
+      digest?: string;
+      result?: SettlementResult;
+      conversion?: Record<string, unknown>;
+      renewal?: Record<string, unknown>;
+    };
     if (data.digest !== digest) return undefined;
     if (conversion && data.conversion && Object.entries(trialSettlementIdentity(conversion))
       .some(([key, value]) => data.conversion?.[key] !== value)) throw new RooqxError("IDEMPOTENCY_CONFLICT");
+    if (renewal && data.renewal && Object.entries(renewalSettlementIdentity(renewal))
+      .some(([key, value]) => data.renewal?.[key] !== value)) throw new RooqxError("IDEMPOTENCY_CONFLICT");
     return data.result;
   };
   // A review is independent of the ordinary fact, even when both share the provider key.
@@ -74,7 +86,7 @@ function validateObservation(fact: VerifiedObservation, policy: SettlementPolicy
   assertUuidV7(fact.binding.accountId);
   assertUuidV7(fact.binding.projectId);
   assertPositivePrincipalMinor(fact.amountMinor);
-  if (!opaque(fact.factKey) || [REVIEW_FACT_PREFIX, TRIAL_ADOPTION_PREFIX].some(prefix => fact.factKey.startsWith(prefix)) || !opaque(fact.reference) || !opaque(fact.binding.merchantRef) ||
+  if (!opaque(fact.factKey) || [REVIEW_FACT_PREFIX, TRIAL_ADOPTION_PREFIX, RENEWAL_ADOPTION_PREFIX].some(prefix => fact.factKey.startsWith(prefix)) || !opaque(fact.reference) || !opaque(fact.binding.merchantRef) ||
       !opaque(policy.destination) || !opaque(policy.assignee) || typeof fact.currency !== "string" || !/^[A-Z]{3}$/.test(fact.currency) ||
       typeof fact.generation !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(fact.generation) ||
       !["lookup", "webhook", "reconciliation", "review"].includes(fact.source) ||
@@ -190,7 +202,45 @@ export async function settleTrialConversion(tx: CheckoutTx, target: BillingTarge
     caseIds: settlement.caseId ? [settlement.caseId] : []}};
 }
 
-async function lockOccurrence(tx: CheckoutTx, target: OccurrenceObservationTarget, conversion?: TrialSettlement) {
+/**
+ * Settle a verified subscription renewal in one transaction. Reuses canonical payment facts,
+ * receipts, locks and surplus review; advances paid coverage forward only on eligible captures.
+ */
+export async function settleRenewalPayment(tx: CheckoutTx, target: BillingTarget,
+  evidence: RenewalSettlementEvidence, routing: SettlementPolicy) {
+  const policy = {...routing};
+  const snapshot = snapshotObservation(evidence.capture);
+  if (snapshot.kind !== "capture") invalid();
+  validateObservation(snapshot, policy);
+  const {route, capture, renewal} = await prepareRenewalSettlement(tx, target, {...evidence, capture: snapshot});
+  const settlement = await settleBoundObservation(tx, route, capture, policy, undefined, renewal);
+  if (!renewal.occurrenceId && settlement.disposition === "quarantined") {
+    const attributed = await tx.db.selectFrom("payments").select("id").where("id", "=", settlement.paymentId)
+      .where("capture_id", "=", capture.captureId).executeTakeFirst();
+    if (!attributed) invalid();
+  }
+  const {occurrenceId} = renewal;
+  let state: "paid" | "review" = "review";
+  if (occurrenceId) {
+    // Only the occurrence selected by the immutable renewal_paid event remains paid when
+    // duplicate or mismatched captures share the same period.
+    const event = await tx.db.selectFrom("subscription_events").select("facts")
+      .where("subscription_id", "=", renewal.target.subscriptionId)
+      .where("fact_key", "=", "renewal:paid:" + occurrenceId).executeTakeFirst();
+    const facts = event?.facts;
+    if (facts && typeof facts === "object" && !Array.isArray(facts) && facts.occurrenceId === occurrenceId) {
+      state = "paid";
+    } else {
+      await tx.db.updateTable("billing_occurrences").set({collection_state: "review"})
+        .where("id", "=", occurrenceId).execute();
+    }
+  }
+  return {settlement, collection: {state, paymentIds: [settlement.paymentId],
+    caseIds: settlement.caseId ? [settlement.caseId] : []}};
+}
+
+async function lockOccurrence(tx: CheckoutTx, target: OccurrenceObservationTarget,
+  conversion?: TrialSettlement) {
   const order = await lockOrder(tx, target);
   const bill = await tx.db.selectFrom("billing_occurrences").selectAll()
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
@@ -204,17 +254,18 @@ async function lockOccurrence(tx: CheckoutTx, target: OccurrenceObservationTarge
     .where("account_id", "=", bill.account_id).where("plan_key", "=", bill.plan_key).executeTakeFirst();
   if (!sub || !sub.plan_revision_id || (!conversion && !sub.remote_id)) invalid();
   const revision = await readRevision(tx, target, bill.revision_id);
+  const active = await readSubscriberPlan(tx, target, sub.id);
   const plan = await readPlanRevision(tx, target, bill.account_id, bill.plan_key, bill.plan_revision_id);
   requireMatchingTerms(plan, revision);
-  if (!conversion && sub.plan_revision_id !== plan.id) {
-    const bound = await readPlanRevision(tx, target, bill.account_id, bill.plan_key, sub.plan_revision_id);
-    if (bill.collection_state !== "review" || plan.revision <= bound.revision) invalid();
+  if (!conversion && active.id !== plan.id) {
+    if (bill.collection_state !== "review" || plan.revision <= active.revision) invalid();
   }
   return {order, revision, session: null, bill};
 }
 
 async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget | OccurrenceObservationTarget,
-  supplied: VerifiedObservation, routing: SettlementPolicy, conversion?: TrialSettlement): Promise<SettlementResult> {
+  supplied: VerifiedObservation, routing: SettlementPolicy, conversion?: TrialSettlement, renewal?: RenewalSettlement): Promise<SettlementResult> {
+  if (conversion && renewal) invalid();
   const fact = snapshotObservation(supplied);
   const policy = {destination: routing.destination, assignee: routing.assignee};
   validateObservation(fact, policy);
@@ -264,8 +315,8 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   const reviewReason: ReviewReason | null = foreign ? "merchant_scope_mismatch" :
     wrongTarget || captureConflict ? "target_ownership_mismatch" : remoteConflict ? "remote_identity_conflict" : null;
   const factKey = reviewReason ? reviewFactKey(target, reviewReason, observed.binding, fact.factKey) : fact.factKey;
-  const replay = await replayFact(tx, attempt, payments, target, observed.binding, fact.factKey, digest, factKey, !foreign, conversion);
-  if (replay && (!conversion || fact.kind !== "capture" || reviewReason || replay.disposition !== "surplus")) return replay;
+  const replay = await replayFact(tx, attempt, payments, target, observed.binding, fact.factKey, digest, factKey, !foreign, conversion, renewal);
+  if (replay && (!(conversion || renewal) || fact.kind !== "capture" || reviewReason || replay.disposition !== "surplus")) return replay;
 
   const mismatches = Object.keys(expected).filter(key => {
     const k = key as keyof typeof expected;
@@ -296,13 +347,19 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   }
   if (!payment) invalid();
   let adoptedCaseId: string | undefined;
-  if (conversion && fact.kind === "capture" && !reviewReason && mismatches.length === 0 &&
+  const adopting = conversion ?? renewal;
+  if (adopting && fact.kind === "capture" && !reviewReason && mismatches.length === 0 &&
       payment.status === "succeeded" && payment.amount_minor === observed.amountMinor &&
       payment.currency === fact.currency && payment.captured_at?.getTime() === fact.capturedAt.getTime()) {
-    const alreadyAdopted = await readTrialAdoption(tx, payment, conversion);
+    const alreadyAdopted = conversion
+      ? await readTrialAdoption(tx, payment, conversion)
+      : await readRenewalAdoption(tx, payment, renewal!);
     if (alreadyAdopted) return alreadyAdopted;
-    if (attempt.state === "succeeded" && !order.cancelled_at && order.hold_reason === null && conversion.bindingMatches &&
-        trialCanActivate(conversion.subscription, conversion.bill, fact.capturedAt, now) && !await hasReceipt(tx, target)) {
+    const eligible = conversion
+      ? trialCanActivate(conversion.subscription, conversion.bill, fact.capturedAt, now)
+      : renewalCanActivate(renewal!.subscription, renewal!.bill, fact.capturedAt, now);
+    if (attempt.state === "succeeded" && !order.cancelled_at && order.hold_reason === null && adopting.bindingMatches &&
+        eligible && !await hasReceipt(tx, target)) {
       adoptedCaseId = await lockCoveragePlaceholder(tx, payment);
     }
   }
@@ -364,7 +421,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     result.disposition = receipt ? "fulfilled" : surplus ? "surplus" : "ignored";
   } else {
     if (adoptedCaseId) {
-      kind = "trial_capture_adopted";
+      kind = renewal ? "renewal_capture_adopted" : "trial_capture_adopted";
       const bindings = newRemoteBindings(attempt, fact);
       if (Object.keys(bindings).length) await tx.db.updateTable("provider_transactions").set(bindings).where("id", "=", attempt.id).execute();
     } else {
@@ -376,17 +433,20 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     }
     const terms = validateStoredRevision(revision);
 
-    // Only the explicit first-collection path can activate a trial. An already selected
-    // slot or an ineligible period leaves the capture intact and opens a surplus case.
-    const trialReason = conversion
+    // Only explicit conversion or renewal paths can advance paid coverage. An already selected
+    // slot, cancelled subscription or ineligible period leaves the capture in a surplus case.
+    const subscriptionReason = conversion
       ? (!conversion.bindingMatches || !trialCanActivate(conversion.subscription, conversion.bill, fact.capturedAt, now)
           ? "trial_conversion_ineligible" : null)
+      : renewal
+      ? (!renewal.bindingMatches || !renewalCanActivate(renewal.subscription, renewal.bill, fact.capturedAt, now)
+          ? "renewal_ineligible" : null)
       : "subscription_coverage_pending";
     reason = order.cancelled_at ? "order_cancelled" : order.hold_reason !== null ? "order_held" :
-      revision.mode === "subscription" ? trialReason : null;
+      revision.mode === "subscription" ? subscriptionReason : null;
     if (!reason) {
-      // Ordinary purchases require a real checkout. A verified trial bill may be sessionless.
-      if (!session && !conversion) invalid();
+      // Ordinary purchases require a real checkout. Verified trial and renewal bills may be sessionless.
+      if (!session && !conversion && !renewal) invalid();
       const receipt = await tx.db.insertInto("purchase_receipts").values({id: generateUuidV7(), ...scopeColumns(target),
         order_id: order.id, payment_id: payment.id, issued_at: now})
         .onConflict(c => c.doNothing()).returning("id").executeTakeFirst();
@@ -407,12 +467,14 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
           await postPurchasedGrant(tx, {...target, groupId: receipt.id, reason: "purchase"}, payment.id);
         }
         if (adoptedCaseId) {
-          await tx.db.updateTable("adjustment_cases").set({state: "resolved", resolution: "trial_conversion_verified",
+          await tx.db.updateTable("adjustment_cases").set({state: "resolved",
+            resolution: renewal ? "renewal_verified" : "trial_conversion_verified",
             next_reconcile_at: null}).where("id", "=", adoptedCaseId).execute();
         }
         if (conversion) await activateTrial(tx, conversion, receipt.id, fact, policy, now, adoptedCaseId);
+        if (renewal) await activateRenewal(tx, renewal, receipt.id, fact, policy, now, adoptedCaseId);
         if (session) await tx.db.updateTable("checkout_sessions").set({state: "completed",
-          closed_at: session.closed_at ?? now, completed_at: conversion ? session.completed_at ?? now : now}).where("id", "=", session.id).execute();
+          closed_at: session.closed_at ?? now, completed_at: (conversion || renewal) ? session.completed_at ?? now : now}).where("id", "=", session.id).execute();
       } else {
         // No case or activation changes until the receipt insert actually wins.
         if (adoptedCaseId) return replay ?? {disposition: "surplus", paymentId: payment.id, receiptId: null, caseId: adoptedCaseId};
@@ -427,9 +489,10 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   }
 
   const auditCaseId = adoptedCaseId ?? result.caseId;
-  await appendFact(tx, payment, {key: adoptedCaseId ? TRIAL_ADOPTION_PREFIX + payment.id : factKey, kind, source: fact.source, at: now,
+  await appendFact(tx, payment, {key: adoptedCaseId ? (renewal ? RENEWAL_ADOPTION_PREFIX : TRIAL_ADOPTION_PREFIX) + payment.id : factKey, kind, source: fact.source, at: now,
     correlationId: fact.correlationId, ...(auditCaseId ? {caseId: auditCaseId} : {}),
-    facts: {digest, expected, observed, capture, ...(conversion ? {conversion: trialSettlementIdentity(conversion)} : {}), providerFactKey: fact.factKey, previousStatus, generation: fact.generation, mismatches, reason, result}});
+    facts: {digest, expected, observed, capture, ...(conversion ? {conversion: trialSettlementIdentity(conversion)} : {}),
+      ...(renewal ? {renewal: renewalSettlementIdentity(renewal)} : {}), providerFactKey: fact.factKey, previousStatus, generation: fact.generation, mismatches, reason, result}});
   // The original effect fixes its audience. A later fact may add history, not destinations.
   if (newReceipt || reviewCase?.created) {
     const eventKey = result.receiptId ? "receipt:" + result.receiptId : "case:" + result.caseId;
