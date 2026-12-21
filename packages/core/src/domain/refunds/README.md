@@ -54,8 +54,8 @@ capacity. Stale owners append evidence only. A successor may reverify and apply
 the same fact under its own claim. Final contradictions retain success, preserve
 both observations, and freeze ordinary refunds in an assigned review case. A
 late success after definitive failure also freezes automation. Importing unrelated
-external refunds, resolving cases or reversing confirmed refunds requires the
-later adjustment owner; no automatic correction or reversal API exists here.
+external refunds and resolving cases requires the later adjustment owner.
+A confirmed individual reversal uses the separate correction entry below.
 
 Purchased credit policy defaults to the original frozen revision (proportional
 reversal if omitted there). A refund can explicitly retain units. Both purchase
@@ -102,3 +102,76 @@ assessment, is not an accounting disposition. Such deferred confirmed history
 blocks further automatic cumulative assessment and ordinary refunds. The later
 adjustment owner must review the baseline and record its correction/assessment;
 this primitive never automatically reverses disputed history or clears that work.
+
+## Task 029 scoped service and item returns
+
+The internal service authorizes each create/get/list call against the exact
+payment owner. Create requires an opaque reason code, not personal notes.
+A versioned intent digest distinguishes normalized item quantities and approved
+shipping components from money-only or omitted amount intent. Earlier v1
+reservation identities remain replayable through the primitive.
+
+For item returns the frozen revision supplies the original component values.
+Each allocation stores gross, discount and tax shares separately as exact
+integer strings. Pending overlapping lines are blocked, failed allocations are
+excluded and the next return rebuilds from the surviving allocations. An
+unallocated prior cash adjustment blocks automated item returns. Full remaining
+cash refunds remain possible; only a fully allocated history permits automatic
+allocation of the remainder. Explicit item returns do not imply shipping.
+
+The trusted dispatch entry persists a first-send lease and exact scoped request
+before invoking the configured adapter outside the transaction. The host must
+supply qualified original method/region/version and wire the existing rail
+authorization, e.g. Paystack's durable approval/consumer. No send is granted
+after a possible first send; invoke the existing observation-only repair owner.
+Stripe's current adapter supports first dispatch only; a conservative
+lookup/review path never assumes protection after cache expiration.
+Full verified refunds revoke only the original capture's grants, in the same
+transaction as projection, credit disposition, evidence and outbox. Reviewed
+credit/access dispositions and unrelated external adjustments remain the
+adjustment owner's responsibility.
+
+## Correction 01: late dispatch admission and confirmed reversal
+
+Connection setup may take long enough for an eligibility decision to become
+stale. After connecting, the dispatcher re-locks the customer, original payment,
+refund history and linked cases, verifies the persisted wire identity and
+rereads the original merchant before the final lease check. A denial records
+evidence and an audit event; a still-current sending claim enters attention
+without releasing its reservation. A stale claim cannot alter a successor's
+lease. The admission transaction ends before the external call. As with any
+external mutation, changes after that admission commit cannot be atomically
+serialized with transport; recovery remains observation-only.
+
+`recordRefundReversal` accepts only a trusted authoritative reversal of a
+previously confirmed, individually identified refund with a bound remote ID.
+It does not reinterpret failed or unavailable reads, or generic charge
+reversals, as corrections. A current observation fence and exact account,
+customer, payment, charge, reference, currency and amount are required.
+The correction event, payment projection, review case, audit and attention
+delivery commit together. Original observations, assessments, credit postings
+and revoked grants stay intact. Reversed history continues to block automatic
+refunds and credit assessments until the reviewed adjustment owner establishes
+the corrected baseline. No units or access are restored automatically.
+
+The shared provider observation contract currently has no authoritative
+individual reversal outcome. A provider/reconciliation owner must add and
+validate that fact before calling this correction entry; a generic rejected
+observation remains contradictory evidence, not a reversal. The original
+capture schema binds account and charge but does not store the original
+method, region or API version. Dispatch persists the trusted resolver's
+qualified values and exact wire identity; historical route provenance and
+recovery qualification remain shared-owner obligations.
+
+## Correction 02: keep full-refund access denied during reversal review
+
+A full payment refund denies the purchase grant even if its stored revocation
+is absent or scheduled for the future. A normal full confirmation makes those
+revocations effective immediately. When an authoritative reversal is about to
+remove a previously full payment projection, the same transaction first makes
+any remaining revocations for that capture effective. This also covers older
+persisted rows and contradictory confirmed refunds held for review. Already
+effective revocation timestamps are preserved; a partial-only reversal does
+not revoke a previously usable grant. Other purchase grants, subscription
+coverage and credit balances are not changed. Reversal cannot restore access
+without the separately reviewed adjustment decision.

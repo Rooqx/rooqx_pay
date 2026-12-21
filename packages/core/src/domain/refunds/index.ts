@@ -2,16 +2,24 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { sql, type Selectable } from "kysely";
 import { RooqxError, isRooqxError } from "../../foundation/errors";
-import { assertPositivePrincipalMinor } from "../../foundation/money";
+import { assertPositivePrincipalMinor, createCanonicalMoney, isSupportedCurrency } from "../../foundation/money";
 import { generateReference } from "../../foundation/reference";
 import { decodePgInt8, encodePgInt8 } from "../../infra/database/codecs";
 import type { DatabaseSchema, RefundsTable, PaymentsTable, AdjustmentCasesTable } from "../../infra/database/schema";
-import type { DatabaseTransaction } from "../../infra/database/transaction";
+import { runTransaction, type DatabaseTransaction } from "../../infra/database/transaction";
+import type { DatabaseClient } from "../../infra/database/client";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
 import { lockCustomer, scopeColumns } from "../checkout/orders";
 import { refundCapacity, transitionRefund, type RefundOutcome } from "./policy";
 import { assessConfirmedRefund } from "../credits/purchase";
 import { observationIdentity, reservationFactKey } from "./facts";
+import { allocateItems, normalizeItems, type ReturnItem } from "./items";
+import { historicalPaymentBinding } from "../customers";
+import type { MerchantBinding } from "../../infra/vault/eligibility";
+import { correlateObservation, type PaymentMethod, type ProviderAdapter, type RequestFor } from "../../infra/providers/contract";
+import { stripeRequestDigest } from "../../infra/providers/stripe";
+import { paystackRequestDigest } from "../../infra/providers/paystack";
+import { encodeProviderAmount } from "../../infra/providers/money";
 
 /** Caller-owned pinned transaction; commit must be known before any dispatch. */
 export type RefundTx = DatabaseTransaction<DatabaseSchema>;
@@ -28,6 +36,10 @@ export interface RefundRequest extends RefundScope {
   readonly currency:string;
   readonly amountMinor?:bigint;
   readonly reverseUnits?:boolean;
+  readonly reason?:string;
+  readonly items?:readonly ReturnItem[];
+  readonly shippingMinor?:bigint;
+  readonly shippingTaxMinor?:bigint;
   readonly actorRef:string;
   readonly destination:string;
 }
@@ -61,11 +73,16 @@ function scopeSnapshot(input:RefundScope):RefundScope {
 }
 function requestSnapshot(input:RefundRequest):RefundRequest {
   const r=data(input), scope=scopeSnapshot(r as unknown as RefundScope);
-  if(Object.keys(r).some(k=>!["projectId","environment","customerId","paymentId","businessKey","currency","amountMinor","reverseUnits","actorRef","destination"].includes(k))) invalid();
+  if(Object.keys(r).some(k=>!["projectId","environment","customerId","paymentId","businessKey","currency","amountMinor","reverseUnits","actorRef","destination","reason","items","shippingMinor","shippingTaxMinor"].includes(k))) invalid();
   if(typeof r.currency!=="string" || !/^[A-Z]{3}$/.test(r.currency)) invalid();
   if(r.amountMinor!==undefined) assertPositivePrincipalMinor(r.amountMinor as bigint);
   if(r.reverseUnits!==undefined && typeof r.reverseUnits!=="boolean") invalid();
+  const items=r.items===undefined?undefined:normalizeItems(r.items);
+  for(const v of [r.shippingMinor,r.shippingTaxMinor]) if(v!==undefined && (typeof v!=="bigint" || v<0n)) invalid();
+  if(items===undefined && (r.shippingMinor!==undefined || r.shippingTaxMinor!==undefined)) invalid();
   return {...scope,businessKey:opaque(r.businessKey),currency:r.currency,actorRef:opaque(r.actorRef),destination:opaque(r.destination),
+    ...(r.reason===undefined?{}:{reason:opaque(r.reason)}),
+    ...(items===undefined?{}:{items,shippingMinor:(r.shippingMinor??0n) as bigint,shippingTaxMinor:(r.shippingTaxMinor??0n) as bigint}),
     ...(r.amountMinor===undefined?{}:{amountMinor:r.amountMinor as bigint}),
     ...(r.reverseUnits===undefined?{}:{reverseUnits:r.reverseUnits as boolean})};
 }
@@ -73,12 +90,12 @@ function refundQuery(tx:RefundTx,s:RefundScope) {
   return tx.db.selectFrom("refunds").selectAll().where("project_id","=",s.projectId)
     .where("environment","=",s.environment).where("customer_id","=",s.customerId).where("payment_id","=",s.paymentId);
 }
-async function lockedPayment(tx:RefundTx,s:RefundScope) {
+async function lockedPayment(tx:RefundTx,s:RefundScope,requireCapture=true) {
   await lockCustomer(tx,s);
   const p=await tx.db.selectFrom("payments").selectAll().where("project_id","=",s.projectId)
     .where("environment","=",s.environment).where("customer_id","=",s.customerId).where("id","=",s.paymentId)
     .forUpdate().executeTakeFirst();
-  if(!p || p.status!=="succeeded" || p.capture_id===null || p.captured_at===null) invalid();
+  if(!p || requireCapture && (p.status!=="succeeded" || p.capture_id===null || p.captured_at===null)) invalid();
   return p;
 }
 async function lockedRefunds(tx:RefundTx,s:RefundScope) {
@@ -101,6 +118,12 @@ async function blockedPayment(tx:RefundTx,s:RefundScope):Promise<boolean> {
   // Even a closed review cannot discard an unassessed, explicitly deferred credit obligation.
   return hasDeferredCredits(await refundQuery(tx,s).execute(),await assessedRefundIds(tx,s),cases);
 }
+/** Make the capture's grant revocation effective without rewriting earlier revocations. */
+async function revokeCaptureGrants(tx:RefundTx,s:RefundScope,now:Date) {
+  await tx.db.updateTable("entitlement_grants").set({revoked_at:now}).where("project_id","=",s.projectId)
+    .where("environment","=",s.environment).where("customer_id","=",s.customerId).where("payment_id","=",s.paymentId)
+    .where(eb=>eb.or([eb("revoked_at","is",null),eb("revoked_at",">",now)])).execute();
+}
 async function projectRefunds(tx:RefundTx,s:RefundScope,principal:bigint,rows:readonly Refund[]) {
   const confirmed=rows.filter(r=>r.status==="succeeded").reduce((a,r)=>a+decodePgInt8(r.amount_minor),0n);
   const active=rows.some(r=>!["succeeded","failed","reversed"].includes(r.status));
@@ -119,20 +142,23 @@ export async function reserveRefund(tx:RefundTx,input:RefundRequest):Promise<Ref
   const r=requestSnapshot(input);
   const project=await tx.db.selectFrom("projects").select("id").where("id","=",r.projectId).executeTakeFirst();
   if(!project) invalid();
-  const requestHash=createHash("sha256").update(JSON.stringify([1,r.paymentId,r.currency,
-    r.amountMinor?.toString()??null,r.reverseUnits??null,r.destination])).digest("hex");
+  const legacy=[1,r.paymentId,r.currency,r.amountMinor?.toString()??null,r.reverseUnits??null,r.destination];
+  // Preserve the original digest for older reservations; new intent cannot alias a legacy request.
+  const hashVersion=r.reason===undefined && r.items===undefined?1:2;
+  const requestHash=createHash("sha256").update(JSON.stringify(hashVersion===1?legacy:
+    [2,...legacy.slice(1),r.reason??null,r.items??null,r.shippingMinor?.toString()??null,r.shippingTaxMinor?.toString()??null])).digest("hex");
   // A single local transaction completes this private command namespace; it has no remote lease.
   const namespace={project_id:r.projectId,environment:r.environment,owner_scope:r.customerId,
     operation_kind:OPERATION,business_key:r.businessKey};
-  await tx.db.insertInto("idempotency_keys").values({id:generateUuidV7(),...namespace,hash_version:1,
+  await tx.db.insertInto("idempotency_keys").values({id:generateUuidV7(),...namespace,hash_version:hashVersion,
     request_hash:requestHash,state:"claimed",resource_id:null,outcome:null,cache_until:null,safe_response:null,
     lease_owner:null,lease_until:null,next_reconcile_at:null,last_admitted_at:null,last_error_code:null})
     .onConflict(c=>c.columns(["project_id","environment","owner_scope","operation_kind","business_key"]).doNothing()).execute();
   const command=await tx.db.selectFrom("idempotency_keys").selectAll().where("project_id","=",r.projectId)
     .where("environment","=",r.environment).where("owner_scope","=",r.customerId).where("operation_kind","=",OPERATION)
     .where("business_key","=",r.businessKey).forUpdate().executeTakeFirstOrThrow();
-  if(command.hash_version!==1) throw new RooqxError("OUTCOME_UNKNOWN");
-  if(command.request_hash!==requestHash) throw new RooqxError("IDEMPOTENCY_CONFLICT");
+  if(command.hash_version!==1 && command.hash_version!==2) throw new RooqxError("OUTCOME_UNKNOWN");
+  if(command.hash_version!==hashVersion || command.request_hash!==requestHash) throw new RooqxError("IDEMPOTENCY_CONFLICT");
   const payment=await lockedPayment(tx,r);
   if(command.resource_id!==null) {
     const prior=await refundQuery(tx,r).where("id","=",command.resource_id).executeTakeFirst();
@@ -158,25 +184,80 @@ export async function reserveRefund(tx:RefundTx,input:RefundRequest):Promise<Ref
   const capacity=refundCapacity(decodePgInt8(payment.amount_minor),previous.map(f=>({amount:decodePgInt8(f.amount_minor),status:f.status})));
   // Flutterwave v3 supplies no safe correlation for overlapping automatic refunds.
   if(account.provider==="flutterwave" && capacity.reserved>0n) invalid();
-  const amount=r.amountMinor??capacity.remaining;
+  const hasLines=revision.mode==="payment" && typeof revision.terms==="object" && revision.terms!==null &&
+    !Array.isArray(revision.terms) && Array.isArray(revision.terms.lineItems);
+  if(r.items!==undefined && !hasLines) invalid();
+  const full=r.items===undefined && (r.amountMinor===undefined || r.amountMinor===capacity.remaining);
+  // A previous unallocated cash adjustment prevents automated item allocation, not cash-only refunds.
+  const allocated=r.items!==undefined || (full && hasLines && previous.every(p=>p.status==="failed" || p.allocation!==null))
+    ?allocateItems(revision.terms,decodePgInt8(payment.amount_minor),previous,r.items,r.shippingMinor??0n,r.shippingTaxMinor??0n):undefined;
+  const amount=allocated?.amount??r.amountMinor??capacity.remaining;
+  if(allocated && ((r.amountMinor!==undefined && amount!==r.amountMinor) || (full && amount!==capacity.remaining))) invalid();
   assertPositivePrincipalMinor(amount);
   if(amount>capacity.remaining) invalid();
   const now=await tx.readClockTimestamp();
   const refund=await tx.db.insertInto("refunds").values({id:generateUuidV7(),...scopeColumns(r),payment_id:r.paymentId,
     account_id:payment.account_id,amount_minor:encodePgInt8(amount),currency:payment.currency,business_key:r.businessKey,
-    provider_ref:generateReference("refund"),remote_id:null,reverse_units:reverseUnits,allocation:null,sent_at:null,
+    provider_ref:generateReference("refund"),remote_id:null,reverse_units:reverseUnits,allocation:allocated?JSON.stringify(allocated.allocation):null,sent_at:null,
     status:"pending",lease_owner:null,lease_until:null,next_reconcile_at:now,last_admitted_at:null,last_error_code:null})
     .returningAll().executeTakeFirstOrThrow();
   await tx.db.insertInto("payment_events").values({id:generateUuidV7(),...scopeColumns(r),account_id:payment.account_id,
     payment_id:payment.id,refund_id:refund.id,case_id:null,fact_key:reservationFactKey(refund.id),kind:"refund_reserved",
     source:"refunds",correlation_id:command.id,observed_at:now,
-    facts:JSON.stringify({destination:r.destination,purchasePolicy,reverseUnits,amountMinor:refund.amount_minor,currency:refund.currency})}).execute();
+    facts:JSON.stringify({destination:r.destination,reason:r.reason??null,purchasePolicy,reverseUnits,amountMinor:refund.amount_minor,currency:refund.currency})}).execute();
   await tx.db.updateTable("idempotency_keys").set({state:"completed",resource_id:refund.id,outcome:"applied"})
     .where("id","=",command.id).execute();
   await projectRefunds(tx,r,decodePgInt8(payment.amount_minor),[...previous,refund]);
   await audit(tx,r,refund.id,"refund.reserve",r.actorRef,command.id);
   return refund;
 }
+/** Host authorization is evaluated anew for each exact scoped operation, even replay.
+ * The host must authenticate the actor and approve the requested business intent before returning true.
+ */
+export type AuthorizeRefund = (operation:"create"|"get"|"list", scope:Readonly<RefundScope>,
+  detail:Readonly<RefundRequest>|string|undefined)=>Promise<boolean>;
+
+/** Internal merchant service. Creation commits the durable reservation; it never authorizes a provider
+ * send itself. The dispatcher must claim it after commit (and reuse existing rail authorization).
+ */
+export function createRefundService(db:DatabaseClient<DatabaseSchema>,authorize:AuthorizeRefund) {
+  async function committed<T>(work:(tx:RefundTx)=>Promise<T>):Promise<T> {
+    const result=await runTransaction(db,work);
+    if(result.status!=="committed") throw result.error;
+    return result.value;
+  }
+  return {
+    /** Authorize approved intent, then create or replay its permanent local reservation. */
+    async create(input:RefundRequest):Promise<Refund> {
+      const request=requestSnapshot(input);
+      if(request.reason===undefined) invalid();
+      const scope=scopeSnapshot(request);
+      if(await authorize("create",Object.freeze(scope),structuredClone(request))!==true) invalid();
+      return committed(tx=>reserveRefund(tx,request));
+    },
+    /** Retrieve only a refund owned by the exact authenticated project, environment, customer and payment. */
+    async get(input:RefundScope,refundId:string):Promise<Refund> {
+      const scope=scopeSnapshot(input);assertUuidV7(refundId);
+      if(await authorize("get",Object.freeze(scope),refundId)!==true) invalid();
+      return committed(async tx=>{
+        await lockedPayment(tx,scope);
+        const row=await refundQuery(tx,scope).where("id","=",refundId).executeTakeFirst();
+        if(!row) invalid();
+        return row;
+      });
+    },
+    /** List the authorized original payment's refunds in stable order. */
+    async list(input:RefundScope):Promise<Refund[]> {
+      const scope=scopeSnapshot(input);
+      if(await authorize("list",Object.freeze(scope),undefined)!==true) invalid();
+      return committed(async tx=>{
+        await lockedPayment(tx,scope);
+        return refundQuery(tx,scope).orderBy("id").execute();
+      });
+    }
+  };
+}
+
 async function audit(tx:RefundTx,s:RefundScope,refundId:string,action:string,actor:string,correlationId:string) {
   await tx.db.insertInto("audit_logs").values({id:generateUuidV7(),project_id:s.projectId,environment:s.environment,
     action,actor_ref:actor,resource_ref:refundId,command_ref:null,correlation_id:correlationId,reason_code:null,outcome:"recorded"}).execute();
@@ -240,19 +321,23 @@ export interface RefundEvidence extends RefundLease {
   readonly remoteId?:string;
   readonly actorRef:string;
 }
-function evidenceSnapshot(input:RefundEvidence):RefundEvidence {
-  const e=data(input);
+function evidenceFields(e:Record<string,unknown>):Omit<RefundEvidence,"outcome"> {
   assertUuidV7(e.owner);assertUuidV7(e.accountId);
   if(typeof e.generation!=="string" || encodePgInt8(decodePgInt8(e.generation))!==e.generation) invalid();
-  if(!["processing","uncertain","needs_attention","succeeded","failed"].includes(e.outcome as string)) invalid();
   assertPositivePrincipalMinor(e.amountMinor as bigint);
   for(const v of [e.captureId,e.reference,...(e.remoteId===undefined?[]:[e.remoteId])])
     if(typeof v!=="string" || v.length===0 || v.length>512 || /[\x00-\x1f\x7f]/u.test(v)) invalid();
   if(typeof e.currency!=="string" || !/^[A-Z]{3}$/.test(e.currency)) invalid();
-  return {owner:e.owner as string,generation:e.generation,factKey:opaque(e.factKey),outcome:e.outcome as RefundOutcome,
+  return {owner:e.owner as string,generation:e.generation,factKey:opaque(e.factKey),
     accountId:e.accountId as string,captureId:e.captureId as string,reference:e.reference as string,
     amountMinor:e.amountMinor as bigint,currency:e.currency,actorRef:opaque(e.actorRef),
     ...(e.remoteId===undefined?{}:{remoteId:e.remoteId as string})};
+}
+function evidenceSnapshot(input:RefundEvidence):RefundEvidence {
+  const e=data(input);
+  const outcome=e.outcome;
+  if(outcome!=="processing" && outcome!=="uncertain" && outcome!=="needs_attention" && outcome!=="succeeded" && outcome!=="failed") invalid();
+  return {...evidenceFields(e),outcome};
 }
 type Payment = Selectable<PaymentsTable>;
 type ReviewCase = Selectable<AdjustmentCasesTable>;
@@ -308,11 +393,11 @@ async function creditDisposition(tx:RefundTx,s:RefundScope,payment:Payment,refun
   const pending=await ensureReview(tx,s,refund,now,eventId,cases,"refund_credit_pending");
   return {status:"pending_review",newAssessment:false,case:pending};
 }
-async function appendObservation(tx:RefundTx,s:RefundScope,refund:Refund,e:RefundEvidence,now:Date,eventId:string,
-  identity:{key:string;digest:string},active:boolean,credit:CreditDisposition,incident?:ReviewCase) {
+async function appendObservation(tx:RefundTx,s:RefundScope,refund:Refund,e:RefundEvidence|RefundReversalEvidence,now:Date,eventId:string,
+  identity:{key:string;digest:string},active:boolean,credit:CreditDisposition,incident?:ReviewCase,correction=false) {
   // The parent lock serializes lookup and insert. Never suppress an insert and audit an orphan ID.
   await tx.db.insertInto("payment_events").values({id:eventId,...scopeColumns(s),account_id:refund.account_id,payment_id:s.paymentId,
-    refund_id:refund.id,case_id:incident?.id??null,fact_key:identity.key,kind:active?"refund_observed":"refund_stale_evidence",
+    refund_id:refund.id,case_id:incident?.id??null,fact_key:identity.key,kind:active?(correction?"refund_reversal_correction":"refund_observed"):"refund_stale_evidence",
     source:"refunds",correlation_id:eventId,observed_at:now,
     facts:JSON.stringify({digest:identity.digest,outcome:e.outcome,accountId:e.accountId,captureId:e.captureId,reference:e.reference,
       amountMinor:e.amountMinor.toString(),currency:e.currency,remoteId:e.remoteId??null,creditDisposition:credit.status,
@@ -422,6 +507,11 @@ export async function observeRefund(tx:RefundTx,input:RefundScope,refundId:strin
   if(credit.status==="pending_review") { needsReview=true;incident=credit.case; }
   await appendObservation(tx,s,refund,e,now,eventId,identity,true,credit,incident);
   await projectRefunds(tx,s,decodePgInt8(payment.amount_minor),current);
+  if(!needsReview && !mismatch && e.outcome==="succeeded" &&
+    current.filter(r=>r.status==="succeeded").reduce((n,r)=>n+decodePgInt8(r.amount_minor),0n)===decodePgInt8(payment.amount_minor)) {
+    // Scheduled revocations are still live. A full verified return ends only this capture's grants now.
+    await revokeCaptureGrants(tx,s,now);
+  }
   await audit(tx,s,refund.id,"refund.observe",e.actorRef,eventId);
   if(needsReview || status!==refund.status && (status==="succeeded" || status==="needs_attention") || credit.newAssessment) {
     await enqueueRefundHook(tx,s,refund,eventId,now,needsReview || status==="needs_attention",incident);
@@ -434,7 +524,222 @@ export async function observeRefund(tx:RefundTx,input:RefundScope,refundId:strin
   return needsReview?"review":"applied";
 }
 
+/** An authoritative, individual refund reversal, not a rejected read or charge dispute.
+ * The trusted verifier must establish that money from a previously confirmed refund was reversed.
+ * An already bound individual remote refund ID is mandatory; generic charge evidence is insufficient.
+ */
+export type RefundReversalEvidence = Omit<RefundEvidence,"outcome"|"remoteId"> & {
+  readonly outcome:"reversed"; readonly remoteId:string;
+};
+
+/** Records a confirmed refund correction without reinstating grants or credit units.
+ * Reviewed accounting remains mandatory before automation can resume (RFC-001 F07).
+ * The provider verifier is responsible for authenticating the reversal outside this transaction.
+ */
+export async function recordRefundReversal(tx:RefundTx,input:RefundScope,refundId:string,supplied:RefundReversalEvidence):
+  Promise<"applied"|"replayed"|"stale"|"review"> {
+  const s=scopeSnapshot(input),raw=data(supplied);
+  if(raw.outcome!=="reversed" || raw.remoteId===undefined) invalid();
+  const verified=evidenceFields(raw);
+  if(!verified.remoteId) invalid();
+  const e:RefundReversalEvidence={...verified,outcome:"reversed",remoteId:verified.remoteId};
+  assertUuidV7(refundId);
+  const payment=await lockedPayment(tx,s),history=await lockedRefunds(tx,s);
+  const refund=history.find(r=>r.id===refundId);
+  if(!refund) invalid();
+  const cases=await lockedReviewCases(tx,s),now=await tx.readClockTimestamp();
+  const active=refund.generation===e.generation && refund.lease_owner===e.owner && refund.lease_until!==null && refund.lease_until>now;
+  const identity=await observationIdentity(tx,s,refund.id,refund.account_id,e,active);
+  if(identity.duplicate) return active?"replayed":"stale";
+  const eventId=generateUuidV7();
+  const noCredit:CreditDisposition={status:"not_required",newAssessment:false};
+  if(!active) {
+    await appendObservation(tx,s,refund,e,now,eventId,identity,false,noCredit);
+    return "stale";
+  }
+  const mismatch=identity.conflict || refund.account_id!==e.accountId || payment.account_id!==e.accountId ||
+    payment.capture_id!==e.captureId || refund.provider_ref!==e.reference || refund.currency!==e.currency ||
+    payment.currency!==e.currency || decodePgInt8(refund.amount_minor)!==e.amountMinor || refund.remote_id!==e.remoteId ||
+    !["succeeded","reversed"].includes(refund.status);
+  const correction=!mismatch && refund.status==="succeeded";
+  // Even an exact reversal is a correction, never a fresh credit or access grant.
+  const incident=await ensureReview(tx,s,refund,now,eventId,cases);
+  if(correction) {
+    // A full projection already denies access, even if a reviewed success or an older writer
+    // left its grant live. Persist that denial before removing the projection; only review
+    // may restore access. A partial-only refund never denied access and needs no grant change.
+    if(payment.refund_status==="full") await revokeCaptureGrants(tx,s,now);
+    await tx.db.updateTable("refunds").set({status:"reversed",next_reconcile_at:null})
+      .where("id","=",refund.id).execute();
+    await projectRefunds(tx,s,decodePgInt8(payment.amount_minor),history.map(r=>r.id===refund.id?{...r,status:"reversed"}:r));
+  }
+  const revision=await tx.db.selectFrom("order_revisions").select("mode").where("id","=",payment.revision_id)
+    .where("project_id","=",s.projectId).where("environment","=",s.environment).where("customer_id","=",s.customerId).executeTakeFirstOrThrow();
+  const credit=correction && revision.mode==="credits"?
+    {status:"pending_review" as const,newAssessment:false as const,case:await ensureReview(tx,s,refund,now,eventId,cases,"refund_credit_pending")}:noCredit;
+  await appendObservation(tx,s,refund,e,now,eventId,identity,true,credit,incident,correction);
+  await audit(tx,s,refund.id,correction?"refund.reverse":"refund.reversal.review",e.actorRef,eventId);
+  await enqueueRefundHook(tx,s,refund,eventId,now,true,incident);
+  const fenced=await tx.db.selectFrom("refunds").select("id").where("id","=",refund.id)
+    .where("generation","=",e.generation).where("lease_owner","=",e.owner)
+    .where("lease_until",">",sql<Date>`clock_timestamp()`).executeTakeFirst();
+  if(!fenced) throw new RooqxError("IDEMPOTENCY_IN_PROGRESS");
+  return correction?"applied":"review";
+}
+
 async function importRemoteLock(tx:RefundTx,s:RefundScope,accountId:string,remoteId:string) {
   const key=JSON.stringify(["rqxp:refund-remote",tx.schema,s.projectId,s.environment,accountId,remoteId]);
   await sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`.execute(tx.db);
+}
+
+/** Original immutable terms and known committed first-send lease for trusted adapter wiring. */
+export interface RefundDispatchTerms {
+  readonly binding:MerchantBinding;
+  readonly claim:RefundClaim;
+}
+/** Resolve original method, region and version from trusted merchant configuration. Connect must
+ * wire the adapter's own authorization (including Paystack's durable consumer), never send itself.
+ */
+export type ResolveRefundDispatch = (terms:Readonly<RefundDispatchTerms>)=>Promise<{
+  apiVersion:string;region:string;method:PaymentMethod;
+  connect(request:RequestFor<"createRefund">,terms:Readonly<RefundDispatchTerms>):Promise<Pick<ProviderAdapter,"scope"|"createRefund">>;
+}>;
+
+/** Trusted worker entry: obtain one first-send claim, persist scoped wire identity, then dispatch.
+ * A repeat is observation-only through the existing repair coordinator. No replay is authorized
+ * even during Stripe's cache window: the frozen Stripe adapter accepts firstDispatch only.
+ */
+export async function dispatchRefund(db:DatabaseClient<DatabaseSchema>,input:RefundScope,refundId:string,resolve:ResolveRefundDispatch):Promise<Refund> {
+  const scope=scopeSnapshot(input);assertUuidV7(refundId);
+  async function committed<T>(work:(tx:RefundTx)=>Promise<T>):Promise<T> {
+    const result=await runTransaction(db,work);
+    if(result.status!=="committed") throw result.error;
+    return result.value;
+  }
+  const admission=await committed(async tx=>{
+    await lockedPayment(tx,scope);
+    const row=await refundQuery(tx,scope).where("id","=",refundId).executeTakeFirst();
+    if(!row) invalid();
+    // Do not consume an observation generation merely by replaying creation.
+    if(row.status!=="pending" || row.sent_at!==null) return {row};
+    const claim=await claimRefund(tx,scope,refundId);
+    const binding=await historicalPaymentBinding(tx,scope,scope.paymentId);
+    return {row:claim.refund,claim,binding};
+  });
+  const {row,claim,binding}=admission;
+  if(!claim || !binding || claim.kind!=="dispatch" || !claim.lease) return row;
+  const lease=claim.lease;
+  const terms={binding,claim};
+  const readRow=()=>committed(async tx=>refundQuery(tx,scope).where("id","=",refundId).executeTakeFirstOrThrow());
+  const inconclusive=async (review:boolean)=>{
+    await committed(async tx=>{
+      const now=await tx.readClockTimestamp();
+      await scheduleRefundRead(tx,scope,refundId,{...lease,review,localOnly:false,nextAt:new Date(now.getTime()+60000)});
+    });
+    return readRow();
+  };
+  if(!isSupportedCurrency(row.currency)) return inconclusive(true);
+  let request:RequestFor<"createRefund">;
+  let adapter:Pick<ProviderAdapter,"scope"|"createRefund">;
+  try {
+    const resolved=await resolve(structuredClone(terms));
+    const base={provider:binding.provider,merchantRef:binding.merchantRef,environment:binding.environment,
+      apiVersion:opaque(resolved.apiVersion),region:opaque(resolved.region),method:resolved.method,operation:"createRefund" as const,
+      reference:row.provider_ref,operationId:row.id,originalChargeId:claim.captureId,
+      amount:createCanonicalMoney(decodePgInt8(row.amount_minor),row.currency)};
+    const wire=encodeProviderAmount(binding.provider,"refund",base.amount);
+    if(binding.provider==="stripe"){
+      const keyed={...base,providerRequestKey:row.provider_ref};
+      request={...keyed,requestDigest:stripeRequestDigest(keyed)};
+    } else if(binding.provider==="paystack"){
+      const body=JSON.stringify({transaction:claim.captureId,amount:Number(wire),currency:row.currency,reference:row.provider_ref});
+      request={...base,requestDigest:paystackRequestDigest(base,"POST","/refund",body)};
+    } else {
+      request=base;
+    }
+    // Commit the exact wire identity while the first generation is still current, before even
+    // connecting a mutation-capable adapter. Recovery never re-plans or remints this identity.
+    await committed(async tx=>{
+      const payment=await lockedPayment(tx,scope);
+      const history=await lockedRefunds(tx,scope),current=history.find(r=>r.id===refundId);
+      const now=await tx.readClockTimestamp();
+      if(!current || current.status!=="sending" || current.generation!==lease.generation || current.lease_owner!==lease.owner ||
+        !current.lease_until || current.lease_until<=now || payment.dispute_status!=="none" ||
+        !safeRefundHistory(payment,history) || await blockedPayment(tx,scope)) throw new RooqxError("OUTCOME_UNKNOWN");
+      const merchant=await tx.db.selectFrom("merchant_provider_accounts").select("id").where("project_id","=",scope.projectId)
+        .where("environment","=",scope.environment).where("id","=",binding.accountId).where("verified_at","is not",null)
+        .where("disabled_at","is",null).executeTakeFirst();
+      if(!merchant) invalid();
+      await tx.db.insertInto("payment_events").values({id:generateUuidV7(),...scopeColumns(scope),account_id:binding.accountId,
+        payment_id:scope.paymentId,refund_id:refundId,case_id:null,fact_key:JSON.stringify(["refund",2,"dispatch",refundId]),
+        kind:"refund_dispatch",source:"refunds",correlation_id:lease.owner,observed_at:now,
+        facts:JSON.stringify({...request,amount:{currency:row.currency,amountMinor:row.amount_minor},wireAmount:wire})}).execute();
+    });
+    adapter=await resolved.connect(structuredClone(request),structuredClone(terms));
+    if(adapter.scope.provider!==request.provider || adapter.scope.merchantRef!==request.merchantRef ||
+      adapter.scope.environment!==request.environment || adapter.scope.apiVersion!==request.apiVersion) return inconclusive(true);
+    if(!await committed(async tx=>{
+      // Connection setup may wait. Re-admit under the same customer/payment/refund locks
+      // rather than relying on a lease granted before a dispute or account disablement.
+      const payment=await lockedPayment(tx,scope,false);
+      const history=await lockedRefunds(tx,scope),current=history.find(r=>r.id===refundId);
+      if(!current) invalid();
+      const cases=await lockedReviewCases(tx,scope);
+      const blocked=await blockedPayment(tx,scope);
+      const dispatchKey=JSON.stringify(["refund",2,"dispatch",refundId]);
+      const expectedFacts=JSON.stringify({...request,amount:{currency:row.currency,amountMinor:row.amount_minor},
+        wireAmount:encodeProviderAmount(binding.provider,"refund",request.amount)});
+      const stored=await tx.db.selectFrom("payment_events").select("id").where("project_id","=",scope.projectId)
+        .where("environment","=",scope.environment).where("customer_id","=",scope.customerId)
+        .where("payment_id","=",scope.paymentId).where("refund_id","=",refundId).where("account_id","=",binding.accountId)
+        .where("fact_key","=",dispatchKey).where("correlation_id","=",lease.owner)
+        .where(sql<boolean>`facts = ${expectedFacts}::jsonb`).executeTakeFirst();
+      // Runtime has read-only merchant privileges; read eligibility last, before the final clock.
+      const merchant=await tx.db.selectFrom("merchant_provider_accounts").selectAll()
+        .where("project_id","=",scope.projectId).where("environment","=",scope.environment)
+        .where("id","=",binding.accountId).executeTakeFirst();
+      const now=await tx.readClockTimestamp();
+      const owns=current.generation===lease.generation && current.lease_owner===lease.owner;
+      const active=owns && current.lease_until!==null && current.lease_until>now;
+      const eligible=active && current.status==="sending" && current.sent_at!==null && current.remote_id===null &&
+        current.account_id===binding.accountId && current.provider_ref===request.reference &&
+        current.amount_minor===row.amount_minor && current.currency===row.currency &&
+        payment.status==="succeeded" && payment.captured_at!==null && payment.capture_id===request.originalChargeId &&
+        payment.account_id===binding.accountId && payment.currency===current.currency && payment.dispute_status==="none" &&
+        safeRefundHistory(payment,history) && !blocked && !!stored && !!merchant &&
+        merchant.provider===binding.provider && merchant.merchant_ref===binding.merchantRef &&
+        merchant.verified_at!==null && merchant.disabled_at===null;
+      if(eligible) return true;
+      // No send occurred through this claim, but keep capacity held: we cannot mint another
+      // first-send authority. A successor's lease and projection must remain untouched.
+      const eventId=generateUuidV7();
+      const incident=active?await ensureReview(tx,scope,current,now,eventId,cases):undefined;
+      if(active && current.status==="sending") {
+        await tx.db.updateTable("refunds").set({status:"needs_attention",lease_owner:null,lease_until:null,
+          next_reconcile_at:now,last_error_code:"verification_required"}).where("id","=",refundId).execute();
+        await enqueueRefundHook(tx,scope,current,eventId,now,true,incident);
+      }
+      await tx.db.insertInto("payment_events").values({id:eventId,...scopeColumns(scope),account_id:current.account_id,
+        payment_id:scope.paymentId,refund_id:refundId,case_id:incident?.id??null,
+        fact_key:JSON.stringify(["refund",2,"dispatch_denied",refundId,lease.generation]),kind:"refund_dispatch_denied",
+        source:"refunds",correlation_id:lease.owner,observed_at:now,
+        facts:JSON.stringify({generation:lease.generation,reason:active?"eligibility_changed":"lease_lost"})}).execute();
+      await audit(tx,scope,refundId,"refund.dispatch.denied","refund-dispatch",eventId);
+      return false;
+    })) return readRow();
+  } catch { return inconclusive(true); }
+  let result;
+  try { result=await adapter.createRefund(request); }
+  catch { return inconclusive(binding.provider!=="paystack"); }
+  if(result.observations.length!==1 || result.reviewRequired) return inconclusive(true);
+  const proof=correlateObservation(result.observations[0]!,request);
+  if(proof.source==="verified_webhook" || !proof.ids.refund || !proof.amount ||
+    proof.outcome==="mismatch" || proof.outcome==="unknown") return inconclusive(true);
+  const outcome={verified_success:"succeeded",rejected:"failed",pending:"processing",action_required:"needs_attention"} as const;
+  const verifiedOutcome=outcome[proof.outcome];
+  // The adapter has correlated the individual refund, not merely an equal amount against the charge.
+  await committed(tx=>observeRefund(tx,scope,refundId,{...lease,factKey:generateUuidV7(),outcome:verifiedOutcome,
+    accountId:binding.accountId,captureId:claim.captureId,reference:row.provider_ref,amountMinor:proof.amount!.amountMinor,
+    currency:row.currency,remoteId:proof.ids.refund!,actorRef:"refund-dispatch"}));
+  return readRow();
 }
