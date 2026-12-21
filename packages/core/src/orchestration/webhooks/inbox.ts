@@ -110,27 +110,31 @@ export async function releaseUnsentInbox(db: InboxDatabase, claim: InboxClaim): 
 export type Completion = "processed" | "ignored" | "retry" | "review";
 /** Finalize only a live generation; apply local domain changes in the same transaction as completion. */
 export async function completeInbox(db: InboxDatabase, claim: InboxRow, apply: (tx: InboxTx) => Promise<Completion>, canCommit: () => boolean = () => true): Promise<Completion | "stale"> {
-  return committed(db, async tx => {
-    const current = await tx.db.selectFrom("webhook_events").selectAll()
-      .where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
-      .where("account_id", "=", claim.account_id).where("id", "=", claim.id).forUpdate().executeTakeFirst();
-    const now = await tx.readClockTimestamp();
-    if (!current || current.state !== "claimed" || current.generation !== claim.generation ||
-        !current.lease_owner || current.lease_owner !== claim.lease_owner || !current.lease_until || current.lease_until <= now) return "stale";
-    if (!canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
-    let result = await apply(tx);
-    // Do not commit domain effects if the lease expired during a lock wait in the coordinator.
-    if (await tx.readClockTimestamp() >= current.lease_until || !canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
-    const checkpoints = [5, 20, 80, 360, 1440, 2880, 4320].map(minutes => current.created_at.getTime() + minutes * 60_000);
-    const next = checkpoints.find(at => at > now.getTime());
-    if (result === "retry" && next === undefined) result = "review";
-    await tx.db.updateTable("webhook_events").set({
-      state: result === "retry" ? "failed" : result, lease_until: null, lease_owner: null,
-      next_reconcile_at: result === "retry" ? new Date(next!) : null,
-      ignore_reason: result === "ignored" ? "known_irrelevant" : null,
-      last_error_code: result === "retry" ? "unresolved" : result === "review" ? "verification_required" : null
-    }).where("project_id", "=", claim.project_id).where("environment", "=", claim.environment).where("id", "=", claim.id).execute();
-    if (!canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
-    return result;
-  });
+  return committed(db, tx => completeInboxTx(tx, claim, apply, canCommit));
+}
+
+/** Complete the inbox under an additional caller-owned resource/job fence in the same transaction. */
+export async function completeInboxTx(tx: InboxTx, claim: InboxRow, apply: (tx: InboxTx) => Promise<Completion>,
+  canCommit: () => boolean): Promise<Completion | "stale"> {
+  const current = await tx.db.selectFrom("webhook_events").selectAll()
+    .where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
+    .where("account_id", "=", claim.account_id).where("id", "=", claim.id).forUpdate().executeTakeFirst();
+  const now = await tx.readClockTimestamp();
+  if (!current || current.state !== "claimed" || current.generation !== claim.generation ||
+      !current.lease_owner || current.lease_owner !== claim.lease_owner || !current.lease_until || current.lease_until <= now) return "stale";
+  if (!canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
+  let result = await apply(tx);
+  // Do not commit domain effects if the lease expired during a lock wait in the coordinator.
+  if (await tx.readClockTimestamp() >= current.lease_until || !canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
+  const checkpoints = [5, 20, 80, 360, 1440, 2880, 4320].map(minutes => current.created_at.getTime() + minutes * 60_000);
+  const next = checkpoints.find(at => at > now.getTime());
+  if (result === "retry" && next === undefined) result = "review";
+  await tx.db.updateTable("webhook_events").set({
+    state: result === "retry" ? "failed" : result, lease_until: null, lease_owner: null,
+    next_reconcile_at: result === "retry" ? new Date(next!) : null,
+    ignore_reason: result === "ignored" ? "known_irrelevant" : null,
+    last_error_code: result === "retry" ? "unresolved" : result === "review" ? "verification_required" : null
+  }).where("project_id", "=", claim.project_id).where("environment", "=", claim.environment).where("id", "=", claim.id).execute();
+  if (!canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
+  return result;
 }

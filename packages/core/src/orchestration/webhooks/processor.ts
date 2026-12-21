@@ -5,7 +5,7 @@ import { lockAttemptPayments } from "../../domain/payments/records";
 import { observeRefund, type RefundScope, type RefundEvidence } from "../../domain/refunds";
 import { correlateObservation, type Observation, type ObservationExpectation } from "../../infra/providers/contract";
 import { envelopeSchema, type InboxEnvelope } from "./evidence";
-import { claimInbox, completeInbox, releaseUnsentInbox, type Completion, type InboxDatabase, type InboxRow, type InboxScope, type InboxTx } from "./inbox";
+import { claimInbox, completeInbox, completeInboxTx, releaseUnsentInbox, type Completion, type InboxDatabase, type InboxRow, type InboxScope, type InboxTx } from "./inbox";
 
 /** Host supplies trusted local correlation and an authenticated read, never a notification-derived mutation.
  * Refund evidence must carry a previously acquired observation-only resource lease.
@@ -51,43 +51,22 @@ async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, acti
   if (!verified.amount || verified.amount.amountMinor !== fact.amountMinor || verified.amount.currency !== fact.currency ||
       verified.reference !== fact.reference) return "review";
   if (action.kind === "payment") {
-    const p = action.fact;
-    if (p.binding.accountId !== claim.account_id || p.binding.projectId !== claim.project_id ||
-        p.binding.environment !== claim.environment || p.binding.provider !== envelope.provider ||
-        p.binding.merchantRef !== envelope.merchantRef || p.customerId !== action.target.customerId ||
-        p.remoteCustomerId !== (verified.ids.customer ?? null) ||
-        (p.remoteSessionId !== undefined && p.remoteSessionId !== verified.ids.session) ||
-        (p.remoteIntentId !== undefined && p.remoteIntentId !== verified.ids.intent) ||
-        (p.remoteItemId !== undefined && p.remoteItemId !== verified.ids.item) ||
-        (p.kind === "capture" && (verified.outcome !== "verified_success" ||
-          p.captureId !== (verified.ids.charge ?? verified.ids.payment ?? verified.ids.transaction) ||
-          p.capturedAt.getTime() !== verified.effectiveAt)) ||
-        (p.kind === "failure" && verified.outcome !== "rejected")) return "review";
-    // Stable economic identity, not the delivery ID or inbox generation. Negative reads are
-    // separated by attempt generation so a stale failure cannot consume a new observation.
-    const attempt = await tx.db.selectFrom("provider_transactions").select("id")
-      .where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
-      .where("account_id", "=", claim.account_id).where("id", "=", action.target.attemptId)
-      .where("customer_id", "=", action.target.customerId).where("order_id", "=", action.target.orderId)
-      .where("session_id", "=", action.target.sessionId).where("reference", "=", p.reference).executeTakeFirst();
-    if (!attempt) return "review";
-    let canonical = p;
-    if (p.kind === "capture" && envelope.provider === "flutterwave") {
-      // V3 currently reports read time rather than a stable capture timestamp. Serialize
-      // with the coordinator's lock order and keep the first confirmed observation time.
-      await lockCheckout(tx, action.target);
-      const payments = await lockAttemptPayments(tx, action.target, action.target.attemptId);
-      const existing = payments.find(row => row.account_id === claim.account_id && row.capture_id === p.captureId &&
-        row.status === "succeeded" && row.captured_at !== null);
-      if (existing?.captured_at) canonical = { ...p, capturedAt: existing.captured_at };
-    }
-    const key = digest([action.target.attemptId, canonical.kind, canonical.kind === "capture" ?
-      canonical.captureId : canonical.generation, canonical.kind === "capture" ? canonical.capturedAt.toISOString() : "",
-      canonical.reference, canonical.amountMinor.toString(), canonical.currency, canonical.remoteCustomerId ?? "",
-      canonical.remoteSessionId ?? "", canonical.remoteIntentId ?? "", canonical.remoteItemId ?? "", canonical.revisionId, canonical.mode]);
-    const result = await settleObservation(tx, action.target, { ...canonical, factKey: key, source: "lookup", correlationId: claim.id }, action.policy);
-    return result.disposition === "quarantined" || result.disposition === "surplus" ? "review" : "processed";
+    return applyPaymentRead(tx, claim, action);
   }
+  return applyRefundRead(tx,claim,action);
+}
+
+/** Apply a correlated refund lookup, never an authorization to send. */
+export async function applyRefundRead(tx:InboxTx,claim:Pick<InboxRow,"project_id"|"environment"|"account_id">,
+  action:Extract<Reconciliation,{kind:"refund"}>):Promise<Completion> {
+  const {proof,expected,target}=action;
+  if(target.projectId!==claim.project_id || target.environment!==claim.environment || proof.source!=="api_read" ||
+      expected.environment!==claim.environment || expected.resource!=="refund") return "review";
+  const verified=correlateObservation(proof,expected);
+  if(verified.outcome==="mismatch" || verified.outcome==="unknown") return "review";
+  if(verified.outcome!=="verified_success" && verified.outcome!=="rejected") return "retry";
+  if(!verified.amount || verified.amount.amountMinor!==action.fact.amountMinor || verified.amount.currency!==action.fact.currency ||
+      verified.reference!==action.fact.reference) return "review";
   const r = action.fact;
   if (r.accountId !== claim.account_id || !verified.ids.refund || verified.ids.refund !== r.remoteId ||
       verified.ids.charge !== r.captureId || r.outcome !== (verified.outcome === "verified_success" ? "succeeded" : "failed")) return "review";
@@ -99,6 +78,55 @@ async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, acti
   const result = await observeRefund(tx, action.target, action.refundId, { ...r,
     factKey: digest([action.refundId, verified.ids.refund, r.outcome]), actorRef: "webhook-inbox" });
   return result === "stale" ? "retry" : result === "review" ? "review" : "processed";
+}
+
+/** Apply the same correlated API read for inbox, customer return and scheduled repair. */
+export async function applyPaymentRead(tx: InboxTx, claim: Pick<InboxRow, "project_id"|"environment"|"account_id"|"id">,
+  action: Extract<Reconciliation, {kind:"payment"}>): Promise<Completion> {
+  const {proof, expected, target, fact} = action;
+  if (target.projectId !== claim.project_id || target.environment !== claim.environment ||
+      proof.source !== "api_read" || expected.environment !== claim.environment || expected.resource !== "payment") return "review";
+  const verified = correlateObservation(proof, expected);
+  if (verified.outcome === "mismatch" || verified.outcome === "unknown") return "review";
+  if (verified.outcome !== "verified_success" && verified.outcome !== "rejected") return "retry";
+  if (!verified.amount || verified.amount.amountMinor !== fact.amountMinor || verified.amount.currency !== fact.currency ||
+      verified.reference !== fact.reference) return "review";
+  const p = action.fact;
+  if (p.binding.accountId !== claim.account_id || p.binding.projectId !== claim.project_id ||
+      p.binding.environment !== claim.environment || p.binding.provider !== expected.provider ||
+      p.binding.merchantRef !== expected.merchantRef || p.customerId !== action.target.customerId ||
+      p.remoteCustomerId !== (verified.ids.customer ?? null) ||
+      (p.remoteSessionId !== undefined && p.remoteSessionId !== verified.ids.session) ||
+      (p.remoteIntentId !== undefined && p.remoteIntentId !== verified.ids.intent) ||
+      (p.remoteItemId !== undefined && p.remoteItemId !== verified.ids.item) ||
+      (p.kind === "capture" && (verified.outcome !== "verified_success" ||
+        p.captureId !== (verified.ids.charge ?? verified.ids.payment ?? verified.ids.transaction) ||
+        p.capturedAt.getTime() !== verified.effectiveAt)) ||
+      (p.kind === "failure" && verified.outcome !== "rejected")) return "review";
+  // Stable economic identity, not the delivery ID or inbox generation. Negative reads are
+  // separated by attempt generation so a stale failure cannot consume a new observation.
+  const attempt = await tx.db.selectFrom("provider_transactions").select("id")
+    .where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
+    .where("account_id", "=", claim.account_id).where("id", "=", action.target.attemptId)
+    .where("customer_id", "=", action.target.customerId).where("order_id", "=", action.target.orderId)
+    .where("session_id", "=", action.target.sessionId).where("reference", "=", p.reference).executeTakeFirst();
+  if (!attempt) return "review";
+  let canonical = p;
+  if (p.kind === "capture" && expected.provider === "flutterwave") {
+    // V3 currently reports read time rather than a stable capture timestamp. Serialize
+    // with the coordinator's lock order and keep the first confirmed observation time.
+    await lockCheckout(tx, action.target);
+    const payments = await lockAttemptPayments(tx, action.target, action.target.attemptId);
+    const existing = payments.find(row => row.account_id === claim.account_id && row.capture_id === p.captureId &&
+      row.status === "succeeded" && row.captured_at !== null);
+    if (existing?.captured_at) canonical = { ...p, capturedAt: existing.captured_at };
+  }
+  const key = digest([action.target.attemptId, canonical.kind, canonical.kind === "capture" ?
+    canonical.captureId : canonical.generation, canonical.kind === "capture" ? canonical.capturedAt.toISOString() : "",
+    canonical.reference, canonical.amountMinor.toString(), canonical.currency, canonical.remoteCustomerId ?? "",
+    canonical.remoteSessionId ?? "", canonical.remoteIntentId ?? "", canonical.remoteItemId ?? "", canonical.revisionId, canonical.mode]);
+  const result = await settleObservation(tx, action.target, { ...canonical, factKey: key, source: "lookup", correlationId: claim.id }, action.policy);
+  return result.disposition === "quarantined" || result.disposition === "surplus" ? "review" : "processed";
 }
 
 // A trusted transport should honor cancellation. Do not let a stuck reader hold the
@@ -122,6 +150,9 @@ export interface InboxBatch {
   deadline: number;
   signal: AbortSignal;
   read: ReadInbox;
+  /** Optional resource coordinator: finish must run inside its fenced transaction. */
+  coordinate?: (input: Parameters<ReadInbox>[0], finish: (tx: InboxTx, action: Reconciliation) =>
+    Promise<Completion|"stale">) => Promise<Completion|"stale"|"busy">;
 }
 
 /** Process due work one row at a time; retain failed or expired claims for subsequent recovery. */
@@ -152,6 +183,18 @@ export async function processInbox(db: InboxDatabase, batch: InboxBatch) {
     else {
       const deadline = Math.min(batch.deadline - commitReserve, Date.now() + 15_000);
       const signal = AbortSignal.any([batch.signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))]);
+      if (batch.coordinate) {
+        try {
+          const result = await batch.coordinate({scope,accountId:claim.account_id,envelope:structuredClone(envelope.data),deadline,signal},
+            (tx, supplied)=>completeInboxTx(tx,claim,t=>apply(t,claim,envelope.data,structuredClone(supplied)),canCommit));
+          if (result === "busy") {
+            if (!await releaseUnsentInbox(db,claim)) counts.stale++;
+            counts.claimed--; counts.deferred++; break;
+          }
+          counts[result]++;
+        } catch { counts.errors++; }
+        continue;
+      }
       try {
         action = structuredClone(await boundedRead(batch.read, { scope, accountId: claim.account_id, envelope: structuredClone(envelope.data), deadline, signal }));
         if (signal.aborted || Date.now() >= deadline) action = { kind: "retry" };

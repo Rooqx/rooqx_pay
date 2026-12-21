@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { parseConfig } from "../../src/foundation/config";
 import { RooqxError } from "../../src/foundation/errors";
 import { createDatabaseClientFromConfig, type DatabaseClient, type PgPoolLike, type PgQueryConfig } from "../../src/infra/database/client";
@@ -34,19 +34,19 @@ async function transact<T>(work:(tx:RefundTx)=>Promise<T>):Promise<T> {
   if(r.status !== "committed") throw r.error;
   return r.value;
 }
-async function fixture():Promise<RefundRequest> {
+async function fixture(provider:"stripe"|"paystack"|"flutterwave" = "stripe", merchantRef="123", captureId=id()):Promise<RefundRequest> {
   const customerId=id(), accountId=id(), orderId=id(), revisionId=id(), sessionId=id(), attemptId=id(), paymentId=id();
   const scope={project_id:projectId,environment:"test"};
   const owned={...scope,customer_id:customerId};
   const now=new Date();
   for(const [table,row] of [
     ["customers",{id:customerId,...scope,external_id:id()}],
-    ["merchant_provider_accounts",{id:accountId,...scope,provider:"stripe",merchant_ref:id(),verified_at:now}],
+    ["merchant_provider_accounts",{id:accountId,...scope,provider,merchant_ref:provider==="paystack"?merchantRef:id(),verified_at:now}],
     ["orders",{id:orderId,...owned,external_ref:id()}],
     ["order_revisions",{id:revisionId,...owned,order_id:orderId,revision:1,mode:"payment",amount_minor:"100",currency:"USD",terms:"{}",terms_hash:"synthetic"}],
     ["checkout_sessions",{id:sessionId,...owned,order_id:orderId,revision_id:revisionId,state:"completed",expires_at:now}],
     ["provider_transactions",{id:attemptId,...owned,order_id:orderId,revision_id:revisionId,session_id:sessionId,account_id:accountId,reference:id(),request_hash:"synthetic",state:"succeeded"}],
-    ["payments",{id:paymentId,...owned,order_id:orderId,revision_id:revisionId,account_id:accountId,attempt_id:attemptId,amount_minor:"100",currency:"USD",status:"succeeded",capture_id:id(),captured_at:now,refund_status:"none",dispute_status:"none"}]
+    ["payments",{id:paymentId,...owned,order_id:orderId,revision_id:revisionId,account_id:accountId,attempt_id:attemptId,amount_minor:"100",currency:"USD",status:"succeeded",capture_id:captureId,captured_at:now,refund_status:"none",dispute_status:"none"}]
   ] as const) await insert(h.client,schema,table,row);
   return {projectId,environment:"test",customerId,paymentId,businessKey:id(),currency:"USD",actorRef:"synthetic-operator",destination:"synthetic-store"};
 }
@@ -536,4 +536,194 @@ test("C3: closing a credit case without assessment cannot unfreeze new reservati
   expect(claim).toMatchObject({kind:"reconcile",refund:{status:"pending",sent_at:null}});
   expect(await successHooks(a.refund.id)).toBe("0");
   expect(await refundAssessments(f.paymentId)).toHaveLength(0);
+});
+
+test("T12: observation-only admission cannot consume the first refund send", async () => {
+  const f = await fixture();
+  const refund = await transact(tx => reserveRefund(tx, {...f, amountMinor: 60n}));
+  const observation = await transact(tx => claimRefund(tx, f, refund.id, "observe"));
+  expect(observation.kind).toBe("reconcile");
+  expect(observation.refund.sent_at).toBeNull();
+  expect(observation.refund.status).toBe("pending");
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`, [refund.id]);
+  const send = await transact(tx => claimRefund(tx, f, refund.id));
+  expect(send.kind).toBe("dispatch");
+  expect(send.refund.sent_at).not.toBeNull();
+});
+
+test("T12: Paystack durable authorization allows one committed send and only recovery after restart", async () => {
+  const { approvePaystackDispatch, paystackDispatchConsumer } = await import("../../src/orchestration/idempotency/paystack-dispatch");
+  const f = await fixture("paystack");
+  const refund = await transact(tx => reserveRefund(tx, {...f, amountMinor: 60n}));
+  await insert(h.client, schema, "credential_versions", {id:id(),project_id:projectId,environment:"test",account_id:refund.account_id,
+    purpose:"api",version:1,source:"environment",activated_at:new Date()});
+  const claim = await transact(tx => claimRefund(tx, f, refund.id));
+  const binding = {projectId,environment:"test",accountId:refund.account_id,provider:"paystack",merchantRef:"123"} as const;
+  const request = {provider:"paystack",merchantRef:"123",environment:"test",apiVersion:"v1",reference:refund.provider_ref,
+    operation:"createRefund",region:"NG",method:"card",amount:{kind:"canonical_money",amountMinor:60n,currency:"USD"},
+    operationId:refund.id,originalChargeId:claim.captureId,requestDigest:"a".repeat(64)} as const;
+  const budget = {integrationId:"123",credentialVersion:1,deadlineMs:Date.now()+10_000};
+  const consume = paystackDispatchConsumer(db,binding);
+  expect(await consume(request,budget)).toEqual({decision:"denied"});
+  await transact(tx => approvePaystackDispatch(tx,binding,request,budget,claim.lease!));
+  const decisions = await Promise.all([consume(request,budget),paystackDispatchConsumer(db,binding)(request,budget)]);
+  expect(decisions.map(d=>d.decision).sort()).toEqual(["dispatch","recover"]);
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`, [refund.id]);
+  expect(await paystackDispatchConsumer(db,binding)(request,budget)).toEqual({decision:"recover",requestDigest:request.requestDigest});
+  expect(await paystackDispatchConsumer(db,binding)({...request,requestDigest:"b".repeat(64)},budget)).toEqual({decision:"denied"});
+});
+
+test("T12 read coordinator holds an unverified refund then recovers the original reference without a send", async () => {
+  const {createRefundCoordinator}=await import("../../src/orchestration/reconciliation/refund");
+  const f=await fixture("paystack","124");
+  const r=await transact(tx=>reserveRefund(tx,{...f,amountMinor:60n}));
+  let known=false,reads=0;
+  const remoteId=id();
+  const coordinator=createRefundCoordinator(db,async terms=>{
+    expect(terms.reference).toBe(r.provider_ref);
+    expect(terms.amount.amountMinor).toBe(60n);
+    const scope={provider:"paystack" as const,merchantRef:"124",environment:"test" as const,apiVersion:"v1"};
+    return {...{scope,region:"NG",method:"card" as const},getRefund:async request=>{
+      expect(request.reference).toBe(r.provider_ref);
+      expect(request.originalChargeId).toBe(terms.captureId);
+      reads++;
+      const at=Date.now();
+      return {observations:[{...scope,reference:r.provider_ref,schemaVersion:1,source:"api_read",resource:"refund",
+        observedAt:at,effectiveAt:at,ids:{charge:terms.captureId,refund:remoteId},amount:request.amount,
+        ...(known?{outcome:"verified_success" as const,reason:"confirmed" as const,nextAction:"none" as const}:
+          {outcome:"pending" as const,reason:"processing" as const,nextAction:"verify" as const})}]};
+    }};
+  });
+  const budget=()=>({deadline:Date.now()+10_000,reserveMs:1000});
+  expect(await coordinator.observe(f,r.id,budget())).toBe("retry");
+  expect((await rows(f.paymentId))[0]).toMatchObject({status:"pending",amount_minor:"60"});
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
+  expect((await transact(tx=>claimRefund(tx,f,r.id))).kind).toBe("dispatch");
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
+  await pool.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '5 seconds' where project_id=$1 and environment='test'`,[projectId]);
+  known=true;
+  expect(await coordinator.observe(f,r.id,budget())).toBe("applied");
+  expect((await rows(f.paymentId))[0]).toMatchObject({status:"succeeded",amount_minor:"60"});
+  expect(reads).toBe(2);
+});
+
+test("T12 a later observation generation cannot mint an approval for an earlier possible Paystack send", async () => {
+  const {approvePaystackDispatch}=await import("../../src/orchestration/idempotency/paystack-dispatch");
+  const f=await fixture("paystack","125");
+  const r=await transact(tx=>reserveRefund(tx,{...f,amountMinor:60n}));
+  await insert(h.client,schema,"credential_versions",{id:id(),project_id:projectId,environment:"test",account_id:r.account_id,
+    purpose:"api",version:1,source:"environment",activated_at:new Date()});
+  expect((await transact(tx=>claimRefund(tx,f,r.id))).kind).toBe("dispatch");
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
+  const observed=await transact(tx=>claimRefund(tx,f,r.id,"observe"));
+  const binding={projectId,environment:"test",accountId:r.account_id,provider:"paystack",merchantRef:"125"} as const;
+  const request={provider:"paystack",merchantRef:"125",environment:"test",apiVersion:"v1",reference:r.provider_ref,
+    operation:"createRefund",region:"NG",method:"card",amount:{kind:"canonical_money",amountMinor:60n,currency:"USD"},
+    operationId:r.id,originalChargeId:observed.captureId,requestDigest:"a".repeat(64)} as const;
+  await expect(transact(tx=>approvePaystackDispatch(tx,binding,request,{integrationId:"125",credentialVersion:1,
+    deadlineMs:Date.now()+10000},observed.lease!))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+});
+
+test("T12 actual Paystack adapter with durable consumer sends one POST across lost reply and reconstructed adapter",async()=>{
+  const {approvePaystackDispatch,paystackDispatchConsumer}=await import("../../src/orchestration/idempotency/paystack-dispatch");
+  const {paystack,paystackRequestDigest}=await import("../../src/infra/providers/paystack");
+  const {API_VERSION,endpoints}=await import("../../src/infra/providers/paystack/manifest");
+  const f=await fixture("paystack","126","9007199254740993");
+  const refund=await transact(tx=>reserveRefund(tx,{...f,amountMinor:60n}));
+  await insert(h.client,schema,"credential_versions",{id:id(),project_id:projectId,environment:"test",account_id:refund.account_id,
+    purpose:"api",version:1,source:"environment",activated_at:new Date()});
+  const claim=await transact(tx=>claimRefund(tx,f,refund.id));
+  const scope={provider:"paystack",merchantRef:"126",environment:"test",apiVersion:API_VERSION} as const;
+  const binding={projectId,environment:"test",accountId:refund.account_id,provider:"paystack",merchantRef:"126"} as const;
+  const base={...scope,operation:"createRefund",reference:refund.provider_ref,region:"NG",method:"card",
+    amount:{kind:"canonical_money",amountMinor:60n,currency:"USD"},operationId:refund.id,originalChargeId:claim.captureId} as const;
+  const body=JSON.stringify({transaction:claim.captureId,amount:60,currency:"USD",reference:refund.provider_ref});
+  const request={...base,requestDigest:paystackRequestDigest(base,"POST","/refund",body)};
+  const budget={integrationId:"126",credentialVersion:1,deadlineMs:Date.now()+20_000};
+  await transact(tx=>approvePaystackDispatch(tx,binding,request,budget,claim.lease!));
+  const capabilities=(["createRefund","getRefund"] as const).map(operation=>({operation,region:"NG",method:"card" as const,currency:"USD" as const,
+    minMinor:1n,maxMinor:100n,apiVersion:API_VERSION,endpoints:[endpoints[operation]!]}));
+  const make=()=>paystack({scope,capabilities,resolveAccount:()=>({credential:{scope,readSecret:()=>"sk_test_synthetic"},
+    integrationId:"126",verification:{method:"operator_attested_binding",evidenceRef:"synthetic-approval",verifiedAtMs:Date.now()-1,credentialVersion:1},
+    capabilities,startsEnabled:true}),operationContext:()=>({deadlineMs:budget.deadlineMs}),consumeDispatch:paystackDispatchConsumer(db,binding),
+    resolveSigning:()=>({scope,integrationId:"126",policy:{mode:"current"},keys:[]})});
+  const response=(data:unknown[])=>new Response(JSON.stringify({status:true,data,meta:{total:data.length,pageCount:1,page:1}}),
+    {headers:{"content-type":"application/json"}});
+  const fetch=vi.fn<typeof globalThis.fetch>().mockRejectedValueOnce(new Error("synthetic lost reply"))
+    .mockResolvedValueOnce(response([])).mockResolvedValueOnce(response([{id:"9007199254740994",transaction:claim.captureId,
+      reference:refund.provider_ref,integration:"126",domain:"test",currency:"USD",amount:60,status:"processed"}]));
+  vi.stubGlobal("fetch",fetch);
+  try {
+    expect((await make().createRefund(request)).reviewRequired).toBe(true);
+    expect((await make().createRefund(request)).observations[0]?.outcome).toBe("verified_success");
+    expect(fetch.mock.calls.map(call=>call[1]?.method)).toEqual(["POST","GET","GET"]);
+  } finally {vi.unstubAllGlobals();}
+});
+
+test("T12 ambiguous Flutterwave reservation has one assigned durable review across restart",async()=>{
+  const {createRefundCoordinator}=await import("../../src/orchestration/reconciliation/refund");
+  const f=await fixture("flutterwave","127","9007199254740993");
+  const r=await transact(tx=>reserveRefund(tx,{...f,amountMinor:60n}));
+  const claim=await transact(tx=>claimRefund(tx,f,r.id));
+  expect(claim.kind).toBe("dispatch");
+  await pool.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
+  const resolve=vi.fn(async()=>{throw new Error("Unknown v3 refund ID must never be read by charge alone");});
+  const options=()=>({deadline:Date.now()+10000,reserveMs:1000});
+  expect(await createRefundCoordinator(db,resolve).observe(f,r.id,options())).toBe("review");
+  const cases=await h.client.query(`select * from ${schema}.adjustment_cases where payment_id=$1`,[f.paymentId]);
+  expect(cases.rows).toHaveLength(1);
+  expect(cases.rows[0]).toMatchObject({state:"open",assigned_to:"refund-review",resolution:null});
+  expect(cases.rows[0].deadline).toBeInstanceOf(Date);
+  expect(cases.rows[0].next_reconcile_at).toBeInstanceOf(Date);
+  // A due case remains assigned even after follow-up; repeated workers notify only once.
+  const caseId=cases.rows[0].id;
+  await h.client.query(`update ${schema}.adjustment_cases set deadline=clock_timestamp()-interval '1 second' where id=$1`,[caseId]);
+  const {followUpLocalCase}=await import("../../src/orchestration/reconciliation/cases");
+  expect(await transact(tx=>followUpLocalCase(tx,f,caseId,f.destination))).toBe("review");
+  expect(await transact(tx=>followUpLocalCase(tx,f,caseId,f.destination))).toBe("review");
+  expect((await h.client.query(`select id from ${schema}.audit_logs where resource_ref=$1 and action='case.review.overdue'`,[caseId])).rowCount).toBe(1);
+  expect((await h.client.query(`select state,resolution from ${schema}.adjustment_cases where id=$1`,[caseId])).rows[0]).toEqual({state:"open",resolution:null});
+
+  await pool.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '5 seconds' where project_id=$1`,[projectId]);
+  await createRefundCoordinator(db,resolve).observe(f,r.id,options());
+  expect((await h.client.query(`select id from ${schema}.adjustment_cases where payment_id=$1`,[f.paymentId])).rowCount).toBe(1);
+  expect((await h.client.query(`select id from ${schema}.audit_logs where resource_ref=$1 and action='refund.read.review'`,[r.id])).rowCount).toBe(1);
+  expect(resolve).not.toHaveBeenCalled();
+  expect((await rows(f.paymentId))[0]).toMatchObject({id:r.id,amount_minor:"60",status:"sending"});
+  await expect(transact(tx=>reserveRefund(tx,{...f,businessKey:id(),amountMinor:60n}))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect((await transact(tx=>claimRefund(tx,f,r.id))).kind).not.toBe("dispatch");
+});
+
+test("F19 busy refund discovery uses the reservation ID and preserves an overdue local review",async()=>{
+  const {dueCandidates}=await import("../../src/orchestration/reconciliation/due");
+  const {acquireLease,releaseLease,resourceKey}=await import("../../src/orchestration/reconciliation/leases");
+  const {createRefundCoordinator}=await import("../../src/orchestration/reconciliation/refund");
+  const f=await fixture(),refund=await transact(tx=>reserveRefund(tx,{...f,amountMinor:60n}));
+  const send=await transact(tx=>claimRefund(tx,f,refund.id));
+  expect(send.kind).toBe("dispatch");
+  // An exact early due time isolates this candidate from other reservations in the suite.
+  await pool.query(`update ${schema}.refunds set next_reconcile_at='1900-01-01T00:00:00Z' where id=$1`,[refund.id]);
+  const first=()=>transact(tx=>dueCandidates(tx,f,"money",1,undefined,true));
+  expect(await first()).toMatchObject([{kind:"refund",id:refund.id,provider_due:true}]);
+  const claim=await acquireLease(db,f,resourceKey(refund.account_id,"refund",refund.id),60000);
+  expect(claim).not.toBeNull();
+  expect(await first()).not.toContainEqual(expect.objectContaining({id:refund.id}));
+  const c=await h.connect();
+  try {
+    await c.query("begin");
+    await c.query("SET LOCAL session_replication_role = replica");
+    await c.query(`update ${schema}.refunds set sent_at=clock_timestamp()-interval '73 hours' where id=$1`,[refund.id]);
+    await c.query("commit");
+  } finally {await h.close(c);}
+  expect(await first()).toMatchObject([{id:refund.id,provider_due:false}]);
+  const resolve=vi.fn(async()=>{throw new Error("Busy refund must not call the provider");});
+  const coordinator=createRefundCoordinator(db,resolve);
+  expect(await coordinator.observe(f,refund.id,{deadline:Date.now()+10000,reserveMs:1000,reviewOnly:true})).toBe("review");
+  expect(resolve).not.toHaveBeenCalled();
+  expect(await first()).not.toContainEqual(expect.objectContaining({id:refund.id}));
+  expect((await rows(f.paymentId))[0]).toMatchObject({id:refund.id,amount_minor:"60",status:"sending"});
+  await expect(transact(tx=>reserveRefund(tx,{...f,businessKey:id(),amountMinor:60n}))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect(await releaseLease(db,claim!)).toBe(true);
+  await pool.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '4 seconds' where id=$1`,[claim!.id]);
+  expect(await first()).toMatchObject([{id:refund.id,provider_due:true}]);
 });

@@ -116,7 +116,7 @@ describe("transport safety", () => {
   });
   it("honors budget before retrying", async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 429, headers: { "Retry-After": "20" } }));
-    await expect(createProviderHttpClient({ fetch, now: () => 0 })(req)).rejects.toMatchObject({ category: "ProviderRateLimitError" });
+    await expect(createProviderHttpClient({ fetch, now: () => 0 })(req)).rejects.toMatchObject({ category: "ProviderRateLimitError", retryAfterMs: 20000 });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
   it("does not retry a possibly dispatched mutation or leak raw errors", async () => {

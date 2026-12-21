@@ -623,3 +623,114 @@ test("T17 targeted retries honor PostgreSQL due time, dead-letter state and audi
   expect((await pollHooks(db, options(), handlers)).claimed).toBe(0);
   expect(invoked).toBe(1);
 });
+
+test("T17 scoped runtime polls committed deliveries, respects pause and shuts down admission", async () => {
+  const { createHookRuntime } = await import("../../../src/orchestration/hooks/runtime");
+  const f = await fixture();
+  const d = await start(f);
+  const fact=await capture(f,d);
+  await transact(tx => settleObservation(tx,{...f,attemptId:d.claim.attemptId},fact,policy));
+  const effect = new Set<string>();
+  let paused = true;
+  const runtime = createHookRuntime(db,{projectId,environment:"test"},
+    new Map([[policy.destination,async delivery=>{effect.add(delivery.deliveryKey); }]]),()=>paused);
+  try {
+    expect(await runtime.start()).toBe("disabled");
+    expect((await runtime.poll(options())).delivered).toBe(0);
+    expect(effect.size).toBe(0);
+    paused=false;
+    expect((await runtime.poll(options())).delivered).toBe(1);
+    expect(effect.size).toBe(1);
+    expect((await runtime.poll(options())).delivered).toBe(0);
+  } finally {await runtime.close();}
+  expect((await runtime.poll(options())).delivered).toBe(0);
+});
+
+test.runIf(process.env.RQXP_REAL_BULLMQ === "1")("Coordinator real queue runtime", async () => {
+  const { createHookRuntime } = await import("../../../src/orchestration/hooks/runtime");
+  const f = await fixture();
+  const d = await start(f);
+  const fact=await capture(f,d);
+  await transact(tx => settleObservation(tx,{...f,attemptId:d.claim.attemptId},fact,policy));
+  const effect = new Set<string>();
+  let paused = true;
+  const redis=await isolatedRedis();
+  const runtime = createHookRuntime(db,{projectId,environment:"test"},
+    new Map([[policy.destination,async delivery=>{effect.add(delivery.deliveryKey); }]]),()=>paused,redis.url);
+  try {
+    expect(await runtime.start()).toBe("started");
+    const hint=()=>runtime.signalDue(Date.now()+5000,new AbortController().signal);
+    expect(await hint()).toBe("disabled");
+    paused=false;
+    await waitFor(async()=>await hint()==="queued");
+    await waitFor(async()=> (await counts(f)).outbox[0]?.state==="delivered");
+    expect(effect.size).toBe(1);
+    await redis.stop();
+    const next=await settled();
+    expect(await hint()).toBe("unavailable");
+    expect((await runtime.poll(options())).delivered).toBe(1);
+    expect((await counts(next.f)).outbox[0]!.state).toBe("delivered");
+    expect(effect.size).toBe(2);
+  }finally{await runtime.close();await redis.close()}
+  expect((await runtime.poll(options())).delivered).toBe(0);
+},30000);
+
+test.runIf(process.env.RQXP_REAL_BULLMQ === "1")("T17 composed Slice 2 runtime signals committed hooks, pauses and recovers from Redis outage",async()=>{
+  const {slice2Runtime}=await import("../../../src/interfaces/http/webhooks/runtime");
+  const first=await fixture(),second=await fixture(),third=await fixture();
+  const fixtures=[first,second,third];
+  const starts=await Promise.all(fixtures.map(start));
+  const facts=await Promise.all(fixtures.map((f,i)=>capture(f,starts[i]!)));
+  for(const d of starts) await h.client.query(`update ${schema}.provider_transactions set remote_intent_id=$1 where id=$2`,["pi_"+d.claim.attemptId.replaceAll("-",""),d.claim.attemptId]);
+  const redis=await isolatedRedis();
+  let paused=true;
+  const effects=new Set<string>();
+  const noop={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
+  const runtime=slice2Runtime(db,first,{policy,paused:()=>paused,redisUrl:redis.url,otherMoney:noop,subscriptions:noop,cleanup:noop,
+    readNonPayment:async()=>({kind:"review"}),
+    resolvePayment:async terms=>{
+      const i=starts.findIndex(d=>d.claim.attemptId===terms.target.attemptId);
+      if(i<0) throw new Error("Unrelated fixture");
+      const fact=facts[i]!,scope={provider:"stripe",merchantRef:terms.binding.merchantRef,environment:"test",apiVersion:"2025-03-31.basil"} as const;
+      return {scope,region:"US",method:"card",verifyPayment:async()=>({observations:[{...scope,resource:"payment",schemaVersion:1,source:"api_read",
+        reference:terms.reference,observedAt:Date.now(),effectiveAt:fact.capturedAt.getTime(),ids:{charge:fact.captureId,payment:fact.captureId,
+          customer:fact.remoteCustomerId!,intent:terms.remoteIntentId!},outcome:"verified_success",reason:"confirmed",nextAction:"none",amount:terms.amount}]})};
+    },
+    destinations:new Map([[policy.destination,async delivery=>{
+      // This represents an independent durable host effect, not a claim before the SQL commit.
+      expect((await h.client.query(`select id from ${schema}.purchase_receipts where id=$1`,[delivery.receiptId])).rowCount).toBe(1);
+      const host=await h.connect();
+      try {
+        await host.query("begin");
+        const r=await host.query("insert into host_receipts values ($1,$2) on conflict do nothing returning delivery_key",[delivery.deliveryKey,delivery.eventKey]);
+        if(r.rowCount===1) await host.query("insert into host_effects values ($1)",[delivery.deliveryKey]);
+        await host.query("commit");effects.add(delivery.deliveryKey);
+      } finally {await h.close(host);}
+    }]])});
+  const observe=(i:number)=>runtime.observe(starts[i]!.claim,Date.now()+15000,new AbortController().signal);
+  const sweep=()=>runtime.sweep({deadline:Date.now()+30000,requestMs:10000,reserveMs:1000});
+  try {
+    expect(await runtime.start()).toBe("started");
+    expect(await observe(0)).toBe("applied");
+    expect((await counts(first)).outbox[0]!.state).toBe("pending");
+    expect(effects.size).toBe(0);
+    paused=false;
+    expect(await observe(1)).toBe("applied");
+    await waitFor(async()=>(await counts(first)).outbox[0]!.state==="delivered");
+    // The third payment is intentionally not due for cron until the explicit outage read.
+    await h.client.query(`update ${schema}.provider_transactions set next_reconcile_at=clock_timestamp()+interval '1 hour' where id=$1`,[starts[2]!.claim.attemptId]);
+    await h.client.query(`update ${schema}.payments set next_reconcile_at=clock_timestamp()+interval '1 hour' where attempt_id=$1`,[starts[2]!.claim.attemptId]);
+    await sweep();
+    expect((await counts(second)).outbox[0]!.state).toBe("delivered");
+    await redis.stop();
+    expect(await observe(2)).toBe("applied");
+    await sweep();
+    const hook=(await counts(third)).outbox[0]!;
+    expect(hook.state).toBe("delivered");
+    expect(effects.size).toBe(3);
+    expect((await h.client.query("select count(*)::int count from host_effects where delivery_key=any($1)",[[...effects]])).rows[0].count).toBe(3);
+    await runtime.close();
+    await sweep();
+    expect(effects.size).toBe(3);
+  } finally {await runtime.close();await redis.close();}
+},40000);

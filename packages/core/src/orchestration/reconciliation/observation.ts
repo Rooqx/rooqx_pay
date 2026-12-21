@@ -1,6 +1,7 @@
+import { ProviderTransportError } from "../../infra/providers/http-client";
 import { awaitCancellation } from "./policy";
 import { RooqxError } from "../../foundation/errors";
-import { acquireLease, releaseLease, resourceKey, withFence, type RepairDb, type RepairLease, type RepairScope, type RepairTx } from "./leases";
+import { acquireLease, releaseLease, resourceKey, observationAdmissionGapMs, withFence, type RepairDb, type RepairLease, type RepairScope, type RepairTx } from "./leases";
 
 /** Canonical provider identity, resolved from trusted local records before polling or cron. */
 export interface ResourceIdentity {accountId:string;kind:string;originalId:string}
@@ -26,38 +27,47 @@ export async function observeResource<T>(db:RepairDb, input:RepairScope, identit
   if (signal?.aborted || deadline-Date.now()<=reserveMs) return "busy";
   const ttl=Math.min(3600000,deadline-Date.now()+reserveMs);
   // Account admission is shared across processes as well as resource admission.
-  const account=await acquireLease(db,scope,resourceKey(resource.accountId,"account",""),ttl,1000);
+  const account=await acquireLease(db,scope,resourceKey(resource.accountId,"account",""),ttl,observationAdmissionGapMs.account);
   if (!account) return "busy";
-  let claim:RepairLease|null=null, cooldown=0, abandon=false;
+  let claim:RepairLease|null=null, cooldown=0, abandon=false, cooldownCommitted=false;
   try {
-    claim=await acquireLease(db,scope,resourceKey(resource.accountId,resource.kind,resource.originalId),ttl,3000);
+    claim=await acquireLease(db,scope,resourceKey(resource.accountId,resource.kind,resource.originalId),ttl,observationAdmissionGapMs.resource);
     if (!claim || signal?.aborted || deadline-Date.now()<=reserveMs) return "busy";
     const transportDeadline=deadline-reserveMs;
     const timeout=AbortSignal.timeout(Math.max(1,transportDeadline-Date.now()));
     const cancellation=signal ? AbortSignal.any([signal,timeout]) : timeout;
     let result:Observation<T>;
     try { result=await awaitCancellation(read({identity:resource,deadline:transportDeadline,signal:cancellation}),cancellation); }
-    catch {
+    catch (error) {
       // A noncooperative read may still be in flight. Leave its claims to expire.
       if(cancellation.aborted){abandon=true;throw new RooqxError("OUTCOME_UNKNOWN");}
-      result={kind:"unavailable"};
+      result=error instanceof ProviderTransportError && error.category==="ProviderRateLimitError"
+        ? {kind:"rate_limited",retryAfterMs:error.retryAfterMs??60000}:{kind:"unavailable"};
     }
     if (result.kind==="rate_limited") {
-      cooldown=Number.isSafeInteger(result.retryAfterMs) && result.retryAfterMs>=0 ? Math.min(3600000,result.retryAfterMs) : 60000;
+      cooldown=Number.isSafeInteger(result.retryAfterMs) && result.retryAfterMs>=0 ? Math.min(8_640_000_000_000_000-Date.now()-60_000,result.retryAfterMs) : 60000;
       result={kind:"rate_limited",retryAfterMs:cooldown};
     }
     if (cancellation.aborted || Date.now()>=transportDeadline) throw new RooqxError("OUTCOME_UNKNOWN");
     await withFence(db,[...(job?[job]:[]),account,claim],async tx=>{
       if (signal?.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
       await apply(tx,result);
+      // Persist the account cooldown in the same fenced commit as the read disposition.
+      // A worker crash after commit cannot shorten the provider retry hint.
+      if(cooldown>0) {
+        const now=await tx.readClockTimestamp();
+        await tx.db.updateTable("job_leases").set({lease_owner:null,lease_until:new Date(Math.min(8_640_000_000_000_000,now.getTime()+cooldown))})
+          .where("id","=",account.id).execute();
+      }
       if (signal?.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
     });
+    cooldownCommitted=cooldown>0;
     return "applied";
   } finally {
     // A replacement may already own either row; release never clears its generation.
     if (!abandon) {
       try {if (claim) await releaseLease(db,claim);}
-      finally {await releaseLease(db,account,undefined,cooldown);}
+      finally {if(!cooldownCommitted) await releaseLease(db,account,undefined,cooldown);}
     }
   }
 }

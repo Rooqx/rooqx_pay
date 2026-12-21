@@ -103,7 +103,7 @@ export async function claimCheckout(tx: CheckoutTx, request: StartCheckout): Pro
   }
   const owner = generateUuidV7(), generation = encodePgInt8(BigInt(attempt.generation) + 1n);
   const won = await tx.db.updateTable("provider_transactions").set({state: "sending", generation, lease_owner: owner,
-    lease_until: due, sent_at: now, next_reconcile_at: due, attempts: attempt.attempts + 1})
+    lease_until: due, sent_at: now, last_admitted_at: now, next_reconcile_at: due, attempts: attempt.attempts + 1})
     .where("id", "=", attempt.id).where("state", "=", "prepared").where("generation", "=", attempt.generation)
     .returning("id").executeTakeFirst();
   if (!won) return {kind: "pending", attemptId: attempt.id};

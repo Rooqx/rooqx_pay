@@ -24,7 +24,7 @@ export type FailureKind = "ProviderAuthError" | "ProviderRateLimitError" | "Prov
 
 /** Safe transport failure. After possible dispatch, mutations always require reconciliation. */
 export class ProviderTransportError extends RooqxError {
-  constructor(readonly category: FailureKind, readonly correlationId: string, readonly possiblyDispatched: boolean, mutation: boolean) {
+  constructor(readonly category: FailureKind, readonly correlationId: string, readonly possiblyDispatched: boolean, mutation: boolean, readonly retryAfterMs?: number) {
     super(possiblyDispatched && mutation ? "OUTCOME_UNKNOWN" :
       category === "ProviderCapabilityError" ? "UNSUPPORTED_CAPABILITY" :
       category === "ProviderValidationError" ? "VALIDATION_ERROR" : "OUTCOME_UNKNOWN");
@@ -152,7 +152,7 @@ export function createProviderHttpClient(testDependencies?: Partial<Dependencies
   const deps = { ...defaults, ...testDependencies };
   return async function send<T>(input: HttpRequest<T>): Promise<T> {
     const correlationId = randomUUID();
-    const fail = (kind: FailureKind, dispatched: boolean, mutation: boolean) => new ProviderTransportError(kind, correlationId, dispatched, mutation);
+    const fail = (kind: FailureKind, dispatched: boolean, mutation: boolean, retryAfter?:number) => new ProviderTransportError(kind, correlationId, dispatched, mutation, retryAfter);
     let url: URL;
     let headers: Headers;
     let mutation: boolean;
@@ -238,7 +238,7 @@ export function createProviderHttpClient(testDependencies?: Partial<Dependencies
       }
       const delay = Math.max(hint, 100 + Math.floor(deps.random() * 200));
       if (mutation || !retryable || attempt === 1 || input.signal?.aborted || deps.now() + delay >= input.deadlineMs) {
-        throw fail(kind, dispatched, mutation);
+        throw fail(kind, dispatched, mutation,kind==="ProviderRateLimitError"?Math.max(hint,1000):undefined);
       }
       try { await deps.delay(delay, input.signal); }
       catch { throw fail("ProviderTimeoutError", dispatched, mutation); }
