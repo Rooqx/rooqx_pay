@@ -6,12 +6,24 @@ import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
 import { sameBinding, type MerchantBinding } from "../../infra/vault/eligibility";
 import { historicalPaymentBinding } from "../customers";
 import { postPurchasedGrant } from "../credits/purchase";
-import { invalid, lockCheckout, scopeColumns, snapshotDate, snapshotSessionScope, validateStoredRevision, type CheckoutTx, type SessionScope } from "../checkout/orders";
+import { invalid, lockCheckout, lockOrder, readRevision, scopeColumns, snapshotDate, snapshotSessionScope, validateStoredRevision, type CheckoutTx, type OrderScope, type SessionScope } from "../checkout/orders";
 import { appendFact, lockAttemptPayments, preparePayment, captureIdentityConflict, remoteIdentityConflict, newRemoteBindings, type Attempt, type Payment } from "../payments/records";
+
+import { requireMatchingTerms } from "../subscriptions/billing";
+import { readPlanRevision } from "../subscriptions/plans";
 
 export interface ObservationTarget extends SessionScope {
   attemptId: string;
 }
+/** An authorized, previously bound renewal; never a substitute for a checkout session. */
+export interface OccurrenceObservationTarget extends OrderScope {
+  occurrenceId: string;
+  subscriptionId: string;
+  revisionId: string;
+  planRevisionId: string;
+  attemptId: string;
+}
+type CaptureTarget = OrderScope & {attemptId: string};
 interface VerifiedBase {
   binding: MerchantBinding;
   customerId: string;
@@ -52,7 +64,7 @@ const REVIEW_FACT_PREFIX = "review-observation:";
 const REVIEW_REASONS = ["merchant_scope_mismatch", "remote_identity_conflict", "target_ownership_mismatch"] as const;
 type ReviewReason = typeof REVIEW_REASONS[number];
 
-function reviewFactKey(target: ObservationTarget, reason: ReviewReason, binding: MerchantBinding, key: string): string {
+function reviewFactKey(target: CaptureTarget, reason: ReviewReason, binding: MerchantBinding, key: string): string {
   return REVIEW_FACT_PREFIX + createHash("sha256")
     .update(JSON.stringify([target.attemptId, reason, binding, key])).digest("hex");
 }
@@ -63,7 +75,7 @@ function snapshotObservation(input: VerifiedObservation): VerifiedObservation {
   return fact.kind === "capture" ? {...fact, capturedAt: snapshotDate(fact.capturedAt)} : fact;
 }
 
-async function replayFact(tx: CheckoutTx, attempt: Attempt, payments: Payment[], target: ObservationTarget,
+async function replayFact(tx: CheckoutTx, attempt: Attempt, payments: Payment[], target: CaptureTarget,
   binding: MerchantBinding, providerKey: string, digest: string, effectiveKey: string, localMerchant: boolean): Promise<SettlementResult | undefined> {
   const reviewKeys = REVIEW_REASONS.map(reason => reviewFactKey(target, reason, binding, providerKey));
   const rows = await tx.db.selectFrom("payment_events").select(["payment_id", "facts", "fact_key"])
@@ -112,7 +124,7 @@ function validateObservation(fact: VerifiedObservation, policy: SettlementPolicy
   } else if (fact.kind !== "failure") invalid();
 }
 
-async function openCase(tx: CheckoutTx, target: ObservationTarget, payment: Payment,
+async function openCase(tx: CheckoutTx, target: CaptureTarget, payment: Payment,
   kind: string, policy: SettlementPolicy, now: Date, caseRef = payment.id) {
   const existing = await tx.db.selectFrom("adjustment_cases").select(["id", "deadline"])
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
@@ -128,7 +140,7 @@ async function openCase(tx: CheckoutTx, target: ObservationTarget, payment: Paym
   return {...created, created: true};
 }
 
-async function enqueue(tx: CheckoutTx, target: ObservationTarget, policy: SettlementPolicy,
+async function enqueue(tx: CheckoutTx, target: CaptureTarget, policy: SettlementPolicy,
   now: Date, key: string, result: SettlementResult, envelope: Record<string, unknown>): Promise<void> {
   await tx.db.insertInto("hook_deliveries").values({id: generateUuidV7(), project_id: target.projectId,
     environment: target.environment, event_key: key, destination: policy.destination,
@@ -161,22 +173,71 @@ async function monitorMismatch(tx: CheckoutTx, attempt: Attempt, now: Date): Pro
 export async function settleObservation(tx: CheckoutTx, input: ObservationTarget,
   supplied: VerifiedObservation, routing: SettlementPolicy): Promise<SettlementResult> {
   const target = {...snapshotSessionScope(input), attemptId: input.attemptId};
+  return settleBoundObservation(tx, target, supplied, routing);
+}
+
+/** Recognize verified money for an existing sessionless bill, without authorizing dispatch.
+ * The billing owner must verify invoice association outside the transaction and project collection
+ * before committing. Both routes use the same payment facts, locks and capture accounting.
+ */
+export async function settleOccurrenceObservation(tx: CheckoutTx, input: OccurrenceObservationTarget,
+  supplied: VerifiedObservation, routing: SettlementPolicy): Promise<SettlementResult> {
+  const {projectId, environment, customerId, orderId, occurrenceId, subscriptionId, revisionId, planRevisionId, attemptId} = input;
+  for (const id of [projectId, customerId, orderId, occurrenceId, subscriptionId, revisionId, planRevisionId, attemptId]) assertUuidV7(id);
+  return settleBoundObservation(tx, {projectId, environment, customerId, orderId, occurrenceId, subscriptionId, revisionId, planRevisionId, attemptId}, supplied, routing);
+}
+
+async function lockOccurrence(tx: CheckoutTx, target: OccurrenceObservationTarget) {
+  const order = await lockOrder(tx, target);
+  const bill = await tx.db.selectFrom("billing_occurrences").selectAll()
+    .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
+    .where("customer_id", "=", target.customerId).where("order_id", "=", target.orderId)
+    .where("id", "=", target.occurrenceId).where("subscription_id", "=", target.subscriptionId)
+    .where("revision_id", "=", target.revisionId).where("plan_revision_id", "=", target.planRevisionId).executeTakeFirst();
+  if (!bill || !bill.invoice_ref || bill.period_start.getTime() >= bill.period_end.getTime()) invalid();
+  const sub = await tx.db.selectFrom("subscriptions").selectAll()
+    .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
+    .where("customer_id", "=", target.customerId).where("id", "=", bill.subscription_id)
+    .where("account_id", "=", bill.account_id).where("plan_key", "=", bill.plan_key).executeTakeFirst();
+  if (!sub || !sub.remote_id || !sub.plan_revision_id) invalid();
+  const revision = await readRevision(tx, target, bill.revision_id);
+  const plan = await readPlanRevision(tx, target, bill.account_id, bill.plan_key, bill.plan_revision_id);
+  requireMatchingTerms(plan, revision);
+  if (sub.plan_revision_id !== plan.id) {
+    const bound = await readPlanRevision(tx, target, bill.account_id, bill.plan_key, sub.plan_revision_id);
+    if (bill.collection_state !== "review" || plan.revision <= bound.revision) invalid();
+  }
+  return {order, revision, session: null, bill};
+}
+
+async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget | OccurrenceObservationTarget,
+  supplied: VerifiedObservation, routing: SettlementPolicy): Promise<SettlementResult> {
   const fact = snapshotObservation(supplied);
   const policy = {destination: routing.destination, assignee: routing.assignee};
   validateObservation(fact, policy);
   assertUuidV7(target.attemptId);
-  const {order, session, revision} = await lockCheckout(tx, target);
+  const context = "sessionId" in target ? await lockCheckout(tx, target) : await lockOccurrence(tx, target);
+  const {order, session, revision} = context;
   const payments = await lockAttemptPayments(tx, target, target.attemptId);
-  const attempt = await tx.db.selectFrom("provider_transactions").selectAll()
+  let query = tx.db.selectFrom("provider_transactions").selectAll()
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
     .where("customer_id", "=", target.customerId).where("order_id", "=", target.orderId)
-    .where("session_id", "=", target.sessionId).where("id", "=", target.attemptId)
-    .forUpdate().executeTakeFirst();
+    .where("id", "=", target.attemptId);
+  query = "sessionId" in target ? query.where("session_id", "=", target.sessionId) :
+    query.where("session_id", "is", null).where("occurrence_id", "=", target.occurrenceId);
+  const attempt = await query.forUpdate().executeTakeFirst();
   if (!attempt || attempt.revision_id !== revision.id || payments.length === 0) invalid();
+  if ("bill" in context) {
+    const {bill} = context;
+    if (attempt.account_id !== bill.account_id || attempt.plan_key !== bill.plan_key ||
+        attempt.plan_revision_id !== bill.plan_revision_id || attempt.request_hash !== revision.terms_hash ||
+        payments.some(p => p.account_id !== bill.account_id || p.revision_id !== revision.id)) invalid();
+  }
   const expectedBinding = await historicalPaymentBinding(tx, target, payments[0]!.id);
   const link = await tx.db.selectFrom("customer_provider_links").select("remote_id")
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
     .where("customer_id", "=", target.customerId).where("account_id", "=", attempt.account_id).executeTakeFirst();
+  if ("bill" in context && !link) invalid();
   const expected = {binding: expectedBinding, customerId: target.customerId, remoteCustomerId: link?.remote_id ?? null,
     reference: attempt.reference, remoteSessionId: attempt.remote_session_id,
     remoteIntentId: attempt.remote_intent_id, remoteItemId: attempt.remote_item_id, revisionId: revision.id, mode: revision.mode,
@@ -299,6 +360,8 @@ export async function settleObservation(tx: CheckoutTx, input: ObservationTarget
     reason = order.cancelled_at ? "order_cancelled" : order.hold_reason !== null ? "order_held" :
       revision.mode === "subscription" ? "subscription_coverage_pending" : null;
     if (!reason) {
+      // Sessionless observations can only recognize subscription money, never fulfill a checkout.
+      if (!session) invalid();
       const receipt = await tx.db.insertInto("purchase_receipts").values({id: generateUuidV7(), ...scopeColumns(target),
         order_id: order.id, payment_id: payment.id, issued_at: now})
         .onConflict(c => c.doNothing()).returning("id").executeTakeFirst();
