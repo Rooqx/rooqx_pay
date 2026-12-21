@@ -33,6 +33,8 @@ export interface VerifiedBillingFact {
   revisionId: string;
   remoteCustomerId: string;
   remoteSubscriptionId: string;
+  /** Recurring item verified on the provider invoice when converting a native trial. */
+  remoteItemId?: string;
   providerPlanId: string;
   invoiceRef: string;
   amountMinor: bigint;
@@ -44,7 +46,7 @@ export interface VerifiedBillingFact {
 
 function conflict(): never { throw new RooqxError("IDEMPOTENCY_CONFLICT"); }
 
-function snapshotInput(input: BillingTarget, observed: VerifiedBillingFact) {
+export function snapshotBillingInput(input: BillingTarget, observed: VerifiedBillingFact) {
   const target = {...input};
   const fact = {...observed, binding: {...observed.binding}};
   const period = snapshotPeriod(fact.periodStart, fact.periodEnd);
@@ -52,6 +54,7 @@ function snapshotInput(input: BillingTarget, observed: VerifiedBillingFact) {
     target.revisionId, target.planRevisionId, fact.binding.accountId]) assertUuidV7(id);
   for (const id of [fact.remoteCustomerId, fact.remoteSubscriptionId, fact.providerPlanId,
     fact.invoiceRef, fact.binding.merchantRef]) opaqueIdentity(id);
+  if (fact.remoteItemId !== undefined) opaqueIdentity(fact.remoteItemId);
   assertPositivePrincipalMinor(fact.amountMinor);
   if (!["lookup", "reconciliation", "review"].includes(fact.source) ||
       !["pending", "failed", "paid"].includes(fact.collection) ||
@@ -71,7 +74,7 @@ export function requireMatchingTerms(plan: PlanRevision, revision: Awaited<Retur
       (terms.planId !== undefined && terms.planId !== plan.providerPlanId)) invalid();
 }
 
-function occurrenceMatches(row: BillingOccurrence, target: BillingTarget, fact: VerifiedBillingFact) {
+export function occurrenceMatches(row: BillingOccurrence, target: BillingTarget, fact: VerifiedBillingFact) {
   return row.customer_id === target.customerId && row.order_id === target.orderId && row.revision_id === target.revisionId &&
     row.account_id === fact.binding.accountId && row.subscription_id === target.subscriptionId &&
     row.plan_revision_id === target.planRevisionId && row.invoice_ref === fact.invoiceRef &&
@@ -86,8 +89,25 @@ function occurrenceMatches(row: BillingOccurrence, target: BillingTarget, fact: 
  */
 export async function bindBillingOccurrence(tx: CheckoutTx, input: BillingTarget,
   observed: VerifiedBillingFact): Promise<BillingOccurrence> {
-  const {target, fact} = snapshotInput(input, observed);
+  const {target, fact} = snapshotBillingInput(input, observed);
   await lockOrder(tx, target);
+  const {plan, accountId} = await verifyBillingOrder(tx, target, fact);
+  const sub = await tx.db.selectFrom("subscriptions").selectAll().where("project_id", "=", target.projectId)
+    .where("environment", "=", target.environment).where("customer_id", "=", target.customerId)
+    .where("id", "=", target.subscriptionId).where("account_id", "=", accountId).executeTakeFirst();
+  if (!sub || sub.plan_key !== plan.planKey || sub.remote_id !== fact.remoteSubscriptionId ||
+      sub.plan_revision_id === null) invalid();
+  const changed = sub.plan_revision_id !== plan.id;
+  if (changed) {
+    if (target.changePolicy !== "period_boundary") invalid();
+    const bound = await readPlanRevision(tx, target, accountId, sub.plan_key, sub.plan_revision_id);
+    if (plan.revision <= bound.revision) invalid();
+  }
+  return storeBillingOccurrence(tx, target, fact, plan.planKey, changed);
+}
+
+/** Validate account, linked customer and immutable order/plan independently of subscription binding. */
+export async function verifyBillingOrder(tx: CheckoutTx, target: BillingTarget, fact: VerifiedBillingFact) {
   const revision = await readRevision(tx, target, target.revisionId);
   const account = await tx.db.selectFrom("merchant_provider_accounts").selectAll()
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
@@ -97,29 +117,28 @@ export async function bindBillingOccurrence(tx: CheckoutTx, input: BillingTarget
   const link = await tx.db.selectFrom("customer_provider_links").select("remote_id")
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
     .where("customer_id", "=", target.customerId).where("account_id", "=", account.id).executeTakeFirst();
-  const sub = await tx.db.selectFrom("subscriptions").selectAll().where("project_id", "=", target.projectId)
-    .where("environment", "=", target.environment).where("customer_id", "=", target.customerId)
-    .where("id", "=", target.subscriptionId).where("account_id", "=", account.id).executeTakeFirst();
-  if (!link || link.remote_id !== fact.remoteCustomerId || !sub || sub.remote_id !== fact.remoteSubscriptionId ||
-      sub.plan_revision_id === null) invalid();
-  const plan = await readPlanRevision(tx, target, account.id, sub.plan_key, target.planRevisionId);
+  if (!link || link.remote_id !== fact.remoteCustomerId) invalid();
+  const terms = validateStoredRevision(revision);
+  if (typeof terms.planKey !== "string") invalid();
+  const plan = await readPlanRevision(tx, target, account.id, terms.planKey, target.planRevisionId);
   requireMatchingTerms(plan, revision);
   if (plan.providerPlanId !== fact.providerPlanId || plan.amountMinor !== fact.amountMinor || plan.currency !== fact.currency) invalid();
-  const changed = sub.plan_revision_id !== plan.id;
-  if (changed) {
-    if (target.changePolicy !== "period_boundary") invalid();
-    const bound = await readPlanRevision(tx, target, account.id, sub.plan_key, sub.plan_revision_id);
-    if (plan.revision <= bound.revision) invalid();
-  }
+  return {plan, accountId: account.id, revision};
+}
+
+/** Store a verified bill after its caller has authorized attachment to the account and slot. */
+export async function storeBillingOccurrence(tx: CheckoutTx, target: BillingTarget, fact: VerifiedBillingFact,
+  planKey: string, changed: boolean): Promise<BillingOccurrence> {
+  const accountId = fact.binding.accountId;
   const initial = changed ? "review" : fact.collection === "paid" ? "awaiting_capture" : fact.collection;
   await tx.db.insertInto("billing_occurrences").values({id: generateUuidV7(), ...scopeColumns(target),
-    order_id: target.orderId, revision_id: target.revisionId, account_id: account.id, subscription_id: sub.id,
-    plan_key: plan.planKey, plan_revision_id: plan.id, invoice_ref: fact.invoiceRef,
+    order_id: target.orderId, revision_id: target.revisionId, account_id: accountId, subscription_id: target.subscriptionId,
+    plan_key: planKey, plan_revision_id: target.planRevisionId, invoice_ref: fact.invoiceRef,
     period_start: fact.periodStart, period_end: fact.periodEnd, collection_state: initial}).onConflict(c => c.doNothing()).execute();
   const rows = await tx.db.selectFrom("billing_occurrences").selectAll()
     .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
     .where(eb => eb.or([eb("order_id", "=", target.orderId), eb.and([
-      eb("account_id", "=", account.id), eb("invoice_ref", "=", fact.invoiceRef)
+      eb("account_id", "=", accountId), eb("invoice_ref", "=", fact.invoiceRef)
     ])])).execute();
   if (rows.length !== 1 || !occurrenceMatches(rows[0]!, target, fact)) conflict();
   const row = rows[0]!;
@@ -141,10 +160,16 @@ export async function bindBillingOccurrence(tx: CheckoutTx, input: BillingTarget
  */
 export async function bindBillingAttempt(tx: CheckoutTx, input: BillingTarget, observed: VerifiedBillingFact,
   evidence: {reference: string; sessionId?: string}): Promise<string> {
-  const target = {...input}, {reference, sessionId} = evidence;
+  const target = {...input}, attempt = {...evidence};
+  const bill = await bindBillingOccurrence(tx, target, observed);
+  return prepareBillingAttempt(tx, target, bill, attempt);
+}
+
+/** Prepare a candidate on a verified bill, before acquiring later financial locks. */
+export async function prepareBillingAttempt(tx: CheckoutTx, target: BillingTarget, bill: BillingOccurrence,
+  {reference, sessionId}: {reference: string; sessionId?: string}): Promise<string> {
   opaqueIdentity(reference);
   if (sessionId !== undefined) assertUuidV7(sessionId);
-  const bill = await bindBillingOccurrence(tx, target, observed);
   if (sessionId !== undefined) {
     const session = await tx.db.selectFrom("checkout_sessions").select("id")
       .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
