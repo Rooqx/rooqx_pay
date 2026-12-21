@@ -24,6 +24,9 @@ function ms(value: number, minimum: number): void {
   if (!Number.isSafeInteger(value) || value < minimum || value > 3600000) throw new RooqxError("VALIDATION_ERROR");
 }
 
+/** Shared observation admission gaps in milliseconds, used by discovery and the lease recheck. */
+export const observationAdmissionGapMs = {account:1000,resource:3000} as const;
+
 /** Stable key for a canonical resource or account. Callers resolve aliases before admission. */
 export function resourceKey(accountId: string, kind: string, originalId: string): string {
   return "resource:" + createHash("sha256").update(JSON.stringify([accountId,kind,originalId])).digest("hex");
@@ -83,7 +86,8 @@ export async function heartbeat(db: RepairDb, lease: RepairLease, ttlMs = 90000)
 
 /** Release or finish only while owned. Optional cooldown honors a provider retry hint. */
 export async function releaseLease(db: RepairDb, lease: RepairLease, finish?: {nextClass:number; error:RepairError|null}, cooldownMs = 0): Promise<boolean> {
-  ms(cooldownMs,0);
+  // Retry-After is not a lease TTL. A valid long provider cooldown must not be shortened.
+  if(!Number.isSafeInteger(cooldownMs) || cooldownMs<0 || cooldownMs>8_640_000_000_000_000) throw new RooqxError("VALIDATION_ERROR");
   if (finish && (!Number.isInteger(finish.nextClass) || finish.nextClass < 0 || finish.nextClass > 4 ||
     (finish.error !== null && !["partial_failure","deadline","unavailable","rate_limited","review"].includes(finish.error)))) throw new RooqxError("VALIDATION_ERROR");
   return committed(db,async tx => {
@@ -91,7 +95,7 @@ export async function releaseLease(db: RepairDb, lease: RepairLease, finish?: {n
     const now = await tx.readClockTimestamp();
     if (!row?.lease_until || row.lease_until <= now) return false;
     await tx.db.updateTable("job_leases").set({
-      lease_owner:null, lease_until:new Date(now.getTime()+cooldownMs),
+      lease_owner:null, lease_until:new Date(Math.min(8_640_000_000_000_000,now.getTime()+cooldownMs)),
       ...(finish ? {next_class:finish.nextClass,last_error_code:finish.error,
         ...(finish.error === null ? {last_success_at:now} : {})} : {})
     }).where("id","=",row.id).execute();

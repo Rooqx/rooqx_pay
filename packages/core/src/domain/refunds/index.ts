@@ -194,11 +194,13 @@ export interface RefundClaim {
 
 /**
  * Claims a pending first send, or an observation-only recovery generation for 60 seconds.
- * Only one committed dispatch result may send. Even after 61 seconds an unresolved send reconciles.
+ * Only one committed dispatch result may send. Pass "observe" for webhook or repair reads;
+ * this never marks a pending reservation as sent. An unresolved send only reconciles.
  * The returned reference, original account and charge must be reused outside this transaction.
  */
-export async function claimRefund(tx:RefundTx,input:RefundScope,refundId:string):Promise<RefundClaim> {
+export async function claimRefund(tx:RefundTx,input:RefundScope,refundId:string, admission:"dispatch"|"observe" = "dispatch"):Promise<RefundClaim> {
   const s=scopeSnapshot(input);assertUuidV7(refundId);
+  if(admission!=="dispatch" && admission!=="observe") invalid();
   const payment=await lockedPayment(tx,s);
   const refunds=await lockedRefunds(tx,s), refund=refunds.find(r=>r.id===refundId);
   if(!refund || refund.account_id!==payment.account_id || refund.currency!==payment.currency) invalid();
@@ -211,7 +213,8 @@ export async function claimRefund(tx:RefundTx,input:RefundScope,refundId:string)
     .where("project_id","=",s.projectId).where("environment","=",s.environment)
     .where("id","=",payment.account_id).executeTakeFirst();
   const merchantReady=merchant!==undefined && merchant.verified_at!==null && merchant.disabled_at===null;
-  const dispatch=merchantReady && safeRefundHistory(payment,refunds) && refund.status==="pending" && refund.sent_at===null && payment.dispute_status==="none" && !await blockedPayment(tx,s);
+  // Notification and repair reads can never spend first-send authority.
+  const dispatch=admission==="dispatch" && merchantReady && safeRefundHistory(payment,refunds) && refund.status==="pending" && refund.sent_at===null && payment.dispute_status==="none" && !await blockedPayment(tx,s);
   const lease={owner:generateUuidV7(),generation:encodePgInt8(decodePgInt8(refund.generation)+1n)};
   const updated=await tx.db.updateTable("refunds").set({lease_owner:lease.owner,generation:lease.generation,
     lease_until:new Date(now.getTime()+60000),last_admitted_at:now,attempts:refund.attempts+1,
@@ -331,6 +334,43 @@ async function enqueueRefundHook(tx:RefundTx,s:RefundScope,refund:Refund,eventId
       amountMinor:refund.amount_minor,currency:refund.currency,caseId:incident?.id??null}),state:"pending",lease_owner:null,lease_until:null,
     next_reconcile_at:now,last_admitted_at:null,last_error_code:null})
     .onConflict(c=>c.columns(["project_id","environment","event_key","destination"]).doNothing()).execute();
+}
+
+/** Record an inconclusive read under the refund's canonical locks, without releasing capacity.
+ * Local deadline review can run independently of provider admission; the provider due time is
+ * changed only by a current observation generation (or a known unclaimed lookup-only incident).
+ */
+export async function scheduleRefundRead(tx:RefundTx,input:RefundScope,refundId:string,options:{
+  generation:string;owner?:string;review:boolean;localOnly:boolean;nextAt:Date;
+}):Promise<boolean> {
+  const s=scopeSnapshot(input);
+  await lockedPayment(tx,s);
+  const refunds=await lockedRefunds(tx,s),refund=refunds.find(r=>r.id===refundId);
+  if(!refund || refund.generation!==options.generation || ["succeeded","failed","reversed"].includes(refund.status)) return false;
+  const now=await tx.readClockTimestamp();
+  if(options.owner && (refund.lease_owner!==options.owner || !refund.lease_until || refund.lease_until<=now)) return false;
+  const aged=now.getTime()-(refund.sent_at??refund.created_at).getTime()>=72*3600000;
+  const review=options.review || aged;
+  if(!options.localOnly && (options.owner || !refund.lease_until || refund.lease_until<=now)) {
+    await tx.db.updateTable("refunds").set({next_reconcile_at:options.nextAt,last_error_code:review?"verification_required":"unresolved",
+      ...(options.owner?{lease_owner:null,lease_until:null}:{})}).where("id","=",refund.id).execute();
+  }
+  if(!review) return false;
+  if(options.localOnly) {
+    const recorded=await tx.db.selectFrom("audit_logs").select("id").where("project_id","=",s.projectId).where("environment","=",s.environment)
+      .where("action","=","refund.read.review").where("resource_ref","=",refund.id).executeTakeFirst();
+    if(recorded) return false;
+  }
+  const cases=await lockedReviewCases(tx,s);
+  const incident=await ensureReview(tx,s,refund,now,generateUuidV7(),cases);
+  const prior=await tx.db.selectFrom("audit_logs").select("id").where("project_id","=",s.projectId).where("environment","=",s.environment)
+    .where("action","=","refund.read.review").where("resource_ref","=",refund.id).where("correlation_id","=",incident.id).executeTakeFirst();
+  if(prior) return false;
+  await tx.db.updateTable("adjustment_cases").set({last_error_code:"verification_required"}).where("id","=",incident.id).execute();
+  await tx.db.insertInto("audit_logs").values({id:generateUuidV7(),project_id:s.projectId,environment:s.environment,action:"refund.read.review",actor_ref:incident.assigned_to,
+    resource_ref:refund.id,command_ref:null,correlation_id:incident.id,reason_code:"verification_required",outcome:"recorded"}).execute();
+  await enqueueRefundHook(tx,s,refund,incident.id,now,true,incident);
+  return true;
 }
 
 /**

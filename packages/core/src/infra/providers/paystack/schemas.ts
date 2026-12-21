@@ -12,7 +12,8 @@ export const envelope = <T>(data: z.ZodType<T>) => z.object({ status: z.literal(
 export const initialized = envelope(z.object({ reference: code, authorization_url: z.string().max(2048), access_code: code }));
 export const payment = envelope(z.object({
   id: opaqueId, domain, reference: code, currency, amount: decimalToken, status,
-  channel: status, integration: integration.optional(), paid_at: timestamp.nullish()
+  channel: status, integration: integration.optional(), paid_at: timestamp.nullish(),
+  customer: z.object({customer_code: code}).optional()
 }));
 export const refund = z.object({
   id: opaqueId, reference: code, integration, domain, currency, amount: decimalToken, status, dispute: opaqueId.nullish(),

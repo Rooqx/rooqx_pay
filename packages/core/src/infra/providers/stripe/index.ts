@@ -39,6 +39,7 @@ export interface StripeTerms {
 export interface StripeAuthorization {
   readonly request: ProviderRequest;
   readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
   readonly firstDispatch?: boolean;
   readonly terms?: StripeTerms;
 }
@@ -245,10 +246,11 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
       // The local guard supplements, never replaces, the durable claim across process crashes.
       dispatched.add(r.reference); dispatched.add(r.providerRequestKey);
     }
-    return { t, w, decision, deadlineMs: authorized.deadlineMs };
+    return { t, w, decision, deadlineMs: authorized.deadlineMs,signal:authorized.signal };
   }
   async function read<T>(p: ReturnType<typeof prepare>, schema: z.ZodType<T>, w = p.w): Promise<T> {
     return send({ decision: p.decision, credential, ...w, schema, deadlineMs: p.deadlineMs,
+      ...(p.signal?{signal:p.signal}:{}),
       ...(w.body === undefined ? {} : { contentType: "application/x-www-form-urlencoded" as const }) });
   }
   function refundEvidence(r: ProviderRequest, d: z.infer<typeof schemas.refund>, source: Observation["source"]): ProviderResult {

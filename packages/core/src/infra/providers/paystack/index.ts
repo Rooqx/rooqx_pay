@@ -37,6 +37,8 @@ export interface PaystackOperationContext {
   readonly interval?: z.infer<typeof schemas.interval>;
   readonly planCode?: string;
   readonly customerCode?: string;
+  /** Existing linked customer for one-time payment verification; not a subscription context. */
+  readonly paymentCustomerCode?: string;
   readonly refundNeedsAttention?: boolean;
   readonly page?: number;
   /** Scoped secret for a non-reversible digest of transient cancellation/bank data. */
@@ -297,7 +299,10 @@ export function paystack(options?: PaystackOptions): PaystackAdapter {
       if (response.data.length !== 1 || response.meta.total !== "1" || response.meta.pageCount !== "1" || response.meta.page !== "1")
         return uncertain(r, "refund", "api_read");
       return refundEvidence(request, a, response.data[0]!, "api_read");
-    } catch { return uncertain(r, "refund", "api_read"); }
+    } catch (error) {
+      if(error instanceof ProviderTransportError && error.category==="ProviderRateLimitError") throw error;
+      return uncertain(r, "refund", "api_read");
+    }
   }
 
   async function subscriptionRead(r: ProviderRequest, a: PaystackAccount, ctx: PaystackOperationContext) {
@@ -352,20 +357,26 @@ export function paystack(options?: PaystackOptions): PaystackAdapter {
         const data = await http(d, a, ctx, "/transaction/verify/" + r.reference, schemas.payment);
         if (data.reference !== r.reference || data.domain !== scope.environment ||
           (data.integration !== undefined && data.integration !== a.integrationId) ||
-          data.channel !== r.method || (r.resourceId && r.resourceId !== data.id)) return mismatch(r, "payment", "api_read");
+          data.channel !== r.method || (r.resourceId && r.resourceId !== data.id) ||
+          (ctx.paymentCustomerCode !== undefined && (!schemas.customerCode.safeParse(ctx.paymentCustomerCode).success ||
+            data.customer?.customer_code !== ctx.paymentCustomerCode))) return mismatch(r, "payment", "api_read");
         if (!amountMatches(r, data.amount, data.currency, "checkout")) return mismatch(r, "payment", "api_read", "amount_mismatch");
         const outcome = data.status === "success" && data.paid_at ? "verified_success" :
           data.status === "failed" ? "rejected" : data.status === "ongoing" ? "action_required" :
           ["pending", "processing", "queued", "abandoned"].includes(data.status) ? "pending" : "unknown";
         const paidAt = data.paid_at ? Date.parse(data.paid_at) : undefined;
         if (paidAt !== undefined && (paidAt <= 0 || paidAt > Date.now() + 300_000)) return mismatch(r, "payment", "api_read", "incompatible_schema");
-        const evidence = result(correlateObservation(observation(r, "payment", "api_read", outcome, { payment: data.id, transaction: data.id, charge: data.id },
+        const evidence = result(correlateObservation(observation(r, "payment", "api_read", outcome, { payment: data.id, transaction: data.id, charge: data.id,
+          ...(ctx.paymentCustomerCode ? {customer:ctx.paymentCustomerCode} : {}) },
           { amount: r.amount, ...(paidAt !== undefined ? { effectiveAt: paidAt } : {}),
             ...(outcome === "unknown" ? { unknownStatusDigest: unknownStatusDigest(data.status) } : {}) }), r));
         // A reversal can be a chargeback or a refund; never fabricate an individual refund.
         return data.status === "reversed" && evidence.observations[0]?.outcome !== "mismatch"
           ? { ...evidence, lifecycle: { kind: "payment_reversal", transactionId: data.id } } : evidence;
-      } catch { return uncertain(r, "payment", "api_read"); }
+      } catch (error) {
+      if(error instanceof ProviderTransportError && error.category==="ProviderRateLimitError") throw error;
+      return uncertain(r, "payment", "api_read");
+    }
     },
     async createRefund(request) {
       const { r, a, d, ctx } = setup(request, "createRefund");

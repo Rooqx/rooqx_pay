@@ -453,3 +453,15 @@ it("T12 keeps consumed refund identity bound to the original integration after a
   await expect(paystack(wiring).createRefund(r)).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
   expect(fetch.mock.calls.map(c => c[1]?.method)).toEqual(["POST", "GET"]);
 });
+
+it("T14 bound payment customer must match current API read, not the webhook or reference alone", async () => {
+  const fetch=mock().mockResolvedValueOnce(reply(payment({customer:{customer_code:"CUS_other"}})))
+    .mockResolvedValueOnce(reply(payment()))
+    .mockResolvedValueOnce(reply(payment({customer:{customer_code:"CUS_synthetic"}})));
+  const adapter=paystack(options({}, {paymentCustomerCode:"CUS_synthetic"}));
+  const request=req("verifyPayment");
+  expect((await adapter.verifyPayment(request)).observations[0]?.outcome).toBe("mismatch");
+  expect((await adapter.verifyPayment(request)).observations[0]?.outcome).toBe("mismatch");
+  expect((await adapter.verifyPayment(request)).observations[0]).toMatchObject({outcome:"verified_success",ids:{customer:"CUS_synthetic"}});
+  expect(fetch).toHaveBeenCalledTimes(3);
+});

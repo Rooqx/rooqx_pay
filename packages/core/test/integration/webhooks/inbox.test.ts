@@ -382,3 +382,148 @@ test("Independent only explicit unsupported evidence persists in review and neve
     signal: new AbortController().signal, read })).toMatchObject({ claimed: 0, deferred: 0, error: null });
   expect(read).not.toHaveBeenCalled();
 });
+
+test.each(["stripe", "paystack", "flutterwave"] as const)("T10/T11 %s: trusted read discovers a capture without notification and replays through inbox", async provider => {
+  const { createPaymentCoordinator } = await import("../../../src/orchestration/reconciliation/payment");
+  const { binding, envelope } = await fixture(provider);
+  const identity = { externalId: id() };
+  const customer = await committed(db, tx => resolveCustomer(tx, binding, identity, { scope: binding, identity }));
+  const remoteCustomerId = id();
+  await committed(db, tx => bindProviderCustomer(tx, customer, binding, remoteCustomerId,
+    { customer, binding, remoteId: remoteCustomerId }));
+  await insert(h.client, schema, "credential_versions", { id: id(), project_id: projectId, environment: binding.environment,
+    account_id: binding.accountId, purpose: "api", version: 1, source: "environment", activated_at: new Date() });
+  const orderId = await committed(db, tx => createOrder(tx, customer, id()));
+  const order = { ...customer, orderId };
+  const revisionId = await committed(db, tx => approveRevision(tx, order, { mode: "payment", amountMinor: 100n, currency: "USD", terms: { features: ["download"] } }));
+  const sessionId = await committed(db, tx => openCheckout(tx, order, revisionId, new Date(Date.now() + 120_000)));
+  const dispatch = await committed(db, tx => claimCheckout(tx, { ...order, sessionId, binding, credentialVersion: 1 }));
+  if (dispatch.kind !== "dispatch") throw new Error("expected dispatch");
+  const target = { ...order, sessionId, attemptId: dispatch.claim.attemptId };
+  const scope = { provider, merchantRef: binding.merchantRef, environment: binding.environment, apiVersion: envelope.apiVersion };
+  const capture = id(), at = Date.now();
+  const hint = { ...scope, reference: dispatch.reference, resource: "payment" as const, schemaVersion: 1 as const,
+    source: "verified_webhook" as const, observedAt: at, effectiveAt: at,
+    ids: { charge: capture, ...(provider === "stripe" ? { session: "cs_test_synthetic" } : {}) } };
+  let enter!:()=>void, release!:()=>void;
+  const entered=new Promise<void>(resolve=>{enter=resolve;});
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  let first=true;
+  const read = vi.fn(async (request: unknown) => {
+    expect(request).toMatchObject({reference:dispatch.reference,amount:{amountMinor:100n,currency:"USD"},provider});
+    if(first){first=false;enter();await blocked;}
+    return ({ observations: [{ ...hint, source: "api_read" as const,
+    outcome: "verified_success" as const, reason: "confirmed" as const, nextAction: "none" as const,
+    amount: {kind: "canonical_money" as const, amountMinor: 100n, currency: "USD" as const},
+    ids: { ...hint.ids, customer: remoteCustomerId, payment: capture } }] }); });
+  const coordinator = createPaymentCoordinator(db, { destination: "synthetic-store", assignee: "synthetic-review" },
+    async terms => {
+      expect(terms.binding).toEqual(binding);
+      expect(terms.target).toEqual(target);
+      expect(terms.remoteCustomerId).toBe(remoteCustomerId);
+      return { scope, region: "NG", method: "card", verifyPayment: read };
+    });
+  // Stripe has no reference endpoint; a persisted session ID enables the missed-event path.
+  if (provider === "stripe") await h.client.query(`update ${schema}.provider_transactions set remote_session_id=$1 where id=$2`, ["cs_test_synthetic", target.attemptId]);
+  const budget = { deadline: Date.now() + 15_000, reserveMs: 1000 };
+  const pull=coordinator.observe(target,budget);
+  await entered;
+  await persistDelivery(db, binding, hash("a"), { ...envelope, hints: [hint] });
+  const batch=()=>({scope:binding,limit:1,deadline:Date.now()+15_000,signal:new AbortController().signal,
+    read:coordinator.readInbox,coordinate:coordinator.coordinate()});
+  try {
+    expect(await coordinator.observe(target,budget)).toBe("busy");
+    expect((await processInbox(db,batch())).deferred).toBe(1);
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {release();}
+  expect(await pull).toBe("applied");
+  // Advance only the persisted admission clock (not the worker's clock) for a deterministic retry.
+  await h.client.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '5 seconds' where project_id=$1 and environment=$2`, [binding.projectId,binding.environment]);
+  expect((await processInbox(db,batch())).processed).toBe(1);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read.mock.calls[0]).toHaveLength(1);
+  const counts = await committed(db, async tx => ({
+    receipts: await tx.db.selectFrom("purchase_receipts").selectAll().where("order_id", "=", orderId).execute(),
+    events: await tx.db.selectFrom("hook_deliveries").selectAll().where("receipt_id", "is not", null).execute()
+  }));
+  expect(counts.receipts).toHaveLength(1);
+  expect(counts.events.filter(e => e.receipt_id === counts.receipts[0]!.id)).toHaveLength(1);
+});
+
+test("T11 runtime sweep discovers a missed Paystack notification by the stored reference", async () => {
+  const { slice2Runtime } = await import("../../../src/interfaces/http/webhooks/runtime");
+  const { binding, envelope } = await fixture("paystack", "live");
+  const identity={externalId:id()};
+  const customer=await committed(db,tx=>resolveCustomer(tx,binding,identity,{scope:binding,identity}));
+  await insert(h.client,schema,"credential_versions",{id:id(),project_id:projectId,environment:"live",account_id:binding.accountId,
+    purpose:"api",version:1,source:"environment",activated_at:new Date()});
+  const orderId=await committed(db,tx=>createOrder(tx,customer,id()));
+  const order={...customer,orderId};
+  const revisionId=await committed(db,tx=>approveRevision(tx,order,{mode:"payment",amountMinor:100n,currency:"USD",terms:{features:["download"]}}));
+  const sessionId=await committed(db,tx=>openCheckout(tx,order,revisionId,new Date(Date.now()+120_000)));
+  const d=await committed(db,tx=>claimCheckout(tx,{...order,sessionId,binding,credentialVersion:1}));
+  if(d.kind!=="dispatch") throw new Error("Expected dispatch");
+  await h.client.query(`update ${schema}.provider_transactions set next_reconcile_at='2000-01-01' where id=$1`,[d.claim.attemptId]);
+  const scope={provider:"paystack" as const,merchantRef:binding.merchantRef,environment:"live" as const,apiVersion:envelope.apiVersion};
+  const captureId=id(),seen=new Set<string>(),at=Date.now();
+  const read=vi.fn(async(request:unknown)=>{
+    expect(request).toMatchObject({reference:d.reference,amount:{amountMinor:100n,currency:"USD"}});
+    return {observations:[{...scope,reference:d.reference,resource:"payment" as const,source:"api_read" as const,
+      schemaVersion:1 as const,observedAt:at,effectiveAt:at,ids:{charge:captureId,payment:captureId},
+      outcome:"verified_success" as const,reason:"confirmed" as const,nextAction:"none" as const,
+      amount:{kind:"canonical_money" as const,amountMinor:100n,currency:"USD" as const}}]};
+  });
+  const later={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
+  const runtime=slice2Runtime(db,binding,{policy:{destination:"synthetic-store",assignee:"synthetic-review"},
+    resolvePayment:async terms=>{
+      if(terms.target.attemptId!==d.claim.attemptId) throw new Error("Unrelated synthetic attempt");
+      return {scope,verifyPayment:read,region:"NG",method:"card"};
+    },destinations:new Map([["synthetic-store",async delivery=>{seen.add(delivery.deliveryKey);}]]),paused:()=>false,
+    otherMoney:later,subscriptions:later,cleanup:later,readNonPayment:async()=>({kind:"review"})});
+  try {
+    const report=await runtime.sweep({deadline:Date.now()+30_000,requestMs:10_000,reserveMs:1000});
+    expect(report.byClass.money.healed).toBeGreaterThanOrEqual(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    const receipt=await committed(db,tx=>tx.db.selectFrom("purchase_receipts").select("id").where("order_id","=",orderId).executeTakeFirstOrThrow());
+    const delivery=await committed(db,tx=>tx.db.selectFrom("hook_deliveries").select("delivery_key").where("receipt_id","=",receipt.id).executeTakeFirstOrThrow());
+    expect(seen.has(delivery.delivery_key)).toBe(true);
+  } finally {await runtime.close();}
+});
+
+test("Paystack first checkout dispatch approval is bound to exact local revision and survives a new consumer", async () => {
+  const {approvePaystackDispatch,paystackDispatchConsumer}=await import("../../../src/orchestration/idempotency/paystack-dispatch");
+  const {binding}=await fixture("paystack");
+  const identity={externalId:id()};
+  const customer=await committed(db,tx=>resolveCustomer(tx,binding,identity,{scope:binding,identity}));
+  await insert(h.client,schema,"credential_versions",{id:id(),project_id:projectId,environment:"test",account_id:binding.accountId,
+    purpose:"api",version:1,source:"environment",activated_at:new Date()});
+  const orderId=await committed(db,tx=>createOrder(tx,customer,id()));
+  const order={...customer,orderId};
+  const revisionId=await committed(db,tx=>approveRevision(tx,order,{mode:"payment",amountMinor:5000n,currency:"NGN",terms:{features:["download"]}}));
+  const sessionId=await committed(db,tx=>openCheckout(tx,order,revisionId,new Date(Date.now()+120_000)));
+  const d=await committed(db,tx=>claimCheckout(tx,{...order,sessionId,binding,credentialVersion:1}));
+  if(d.kind!=="dispatch") throw new Error("expected dispatch");
+  const budget={integrationId:"42",credentialVersion:1,deadlineMs:Date.now()+10_000};
+  const request={provider:"paystack",merchantRef:binding.merchantRef,environment:"test",apiVersion:"2026-12-20",
+    operation:"initializeCheckout",reference:d.reference,region:"NG",method:"card",operationId:d.claim.attemptId,
+    amount:{kind:"canonical_money",amountMinor:5000n,currency:"NGN"},requestDigest:"a".repeat(64)} as const;
+  await expect(committed(db,tx=>approvePaystackDispatch(tx,binding,{...request,amount:{...request.amount,amountMinor:5001n}},budget,d.claim))).rejects.toThrow();
+  // Hold the operation row explicitly while approval and two consumers compete.
+  const blocker=await pool.connect();
+  let approvals:Promise<unknown>, consumers:Promise<Awaited<ReturnType<ReturnType<typeof paystackDispatchConsumer>>>[]>;
+  try {
+    await blocker.query("begin");
+    await blocker.query(`select id from ${schema}.provider_transactions where id=$1 for update`,[d.claim.attemptId]);
+    approvals=committed(db,tx=>approvePaystackDispatch(tx,binding,request,budget,d.claim));
+    const pid=(await blocker.query("select pg_backend_pid() as pid")).rows[0].pid;
+    const limit=Date.now()+5000;
+    while(!(await h.client.query("select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid))",[pid])).rowCount) {
+      if(Date.now()>limit) throw new Error("Approval lock barrier timed out");
+      await new Promise<void>(resolve=>setImmediate(resolve));
+    }
+    consumers=Promise.all([1,2].map(()=>paystackDispatchConsumer(db,binding)(request,budget)));
+  } finally {await blocker.query("rollback");blocker.release();}
+  await approvals!;
+  expect((await consumers!).map(r=>r.decision).sort()).toEqual(["dispatch","recover"]);
+  expect(await paystackDispatchConsumer(db,binding)(request,budget)).toEqual({decision:"recover",requestDigest:request.requestDigest});
+});
