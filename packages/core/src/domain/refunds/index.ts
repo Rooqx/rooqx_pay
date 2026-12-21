@@ -1,3 +1,4 @@
+import { originalRoute, sameRoute, type PaymentRoute } from "../payments/route";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { sql, type Selectable } from "kysely";
@@ -290,12 +291,14 @@ export async function claimRefund(tx:RefundTx,input:RefundScope,refundId:string,
     return {kind:refund.status==="succeeded"||refund.status==="failed"?"terminal":"busy",refund,captureId:payment.capture_id!};
   const terminal=["succeeded","failed","reversed"].includes(refund.status);
   // A reservation cannot authorize a new send after the original merchant is disabled.
-  const merchant=await tx.db.selectFrom("merchant_provider_accounts").select(["verified_at","disabled_at"])
+  const merchant=await tx.db.selectFrom("merchant_provider_accounts").select(["verified_at","disabled_at","provider","merchant_ref"])
     .where("project_id","=",s.projectId).where("environment","=",s.environment)
     .where("id","=",payment.account_id).executeTakeFirst();
   const merchantReady=merchant!==undefined && merchant.verified_at!==null && merchant.disabled_at===null;
   // Notification and repair reads can never spend first-send authority.
-  const dispatch=admission==="dispatch" && merchantReady && safeRefundHistory(payment,refunds) && refund.status==="pending" && refund.sent_at===null && payment.dispute_status==="none" && !await blockedPayment(tx,s);
+  const qualified=admission==="dispatch" && merchantReady &&
+    await originalRoute(tx,payment,{provider:merchant.provider,merchantRef:merchant.merchant_ref});
+  const dispatch=!!qualified && safeRefundHistory(payment,refunds) && refund.status==="pending" && refund.sent_at===null && payment.dispute_status==="none" && !await blockedPayment(tx,s);
   const lease={owner:generateUuidV7(),generation:encodePgInt8(decodePgInt8(refund.generation)+1n)};
   const updated=await tx.db.updateTable("refunds").set({lease_owner:lease.owner,generation:lease.generation,
     lease_until:new Date(now.getTime()+60000),last_admitted_at:now,attempts:refund.attempts+1,
@@ -594,10 +597,11 @@ async function importRemoteLock(tx:RefundTx,s:RefundScope,accountId:string,remot
 
 /** Original immutable terms and known committed first-send lease for trusted adapter wiring. */
 export interface RefundDispatchTerms {
+  readonly route:PaymentRoute;
   readonly binding:MerchantBinding;
   readonly claim:RefundClaim;
 }
-/** Resolve original method, region and version from trusted merchant configuration. Connect must
+/** Resolve credentials for the stored method, region and version. Connect must
  * wire the adapter's own authorization (including Paystack's durable consumer), never send itself.
  */
 export type ResolveRefundDispatch = (terms:Readonly<RefundDispatchTerms>)=>Promise<{
@@ -617,19 +621,24 @@ export async function dispatchRefund(db:DatabaseClient<DatabaseSchema>,input:Ref
     return result.value;
   }
   const admission=await committed(async tx=>{
-    await lockedPayment(tx,scope);
+    const payment=await lockedPayment(tx,scope);
     const row=await refundQuery(tx,scope).where("id","=",refundId).executeTakeFirst();
     if(!row) invalid();
     // Do not consume an observation generation merely by replaying creation.
     if(row.status!=="pending" || row.sent_at!==null) return {row};
-    const claim=await claimRefund(tx,scope,refundId);
     const binding=await historicalPaymentBinding(tx,scope,scope.paymentId);
-    return {row:claim.refund,claim,binding};
+    const route=await originalRoute(tx,payment,binding);
+    if(!route) {
+      await scheduleRefundRead(tx,scope,refundId,{generation:row.generation,review:true,localOnly:true,nextAt:await tx.readClockTimestamp()});
+      return {row};
+    }
+    const claim=await claimRefund(tx,scope,refundId);
+    return {row:claim.refund,claim,binding,route};
   });
-  const {row,claim,binding}=admission;
+  const {row,claim,binding,route}=admission;
   if(!claim || !binding || claim.kind!=="dispatch" || !claim.lease) return row;
   const lease=claim.lease;
-  const terms={binding,claim};
+  const terms={binding,claim,route};
   const readRow=()=>committed(async tx=>refundQuery(tx,scope).where("id","=",refundId).executeTakeFirstOrThrow());
   const inconclusive=async (review:boolean)=>{
     await committed(async tx=>{
@@ -643,8 +652,9 @@ export async function dispatchRefund(db:DatabaseClient<DatabaseSchema>,input:Ref
   let adapter:Pick<ProviderAdapter,"scope"|"createRefund">;
   try {
     const resolved=await resolve(structuredClone(terms));
+    if(!sameRoute(route,resolved)) return inconclusive(true);
     const base={provider:binding.provider,merchantRef:binding.merchantRef,environment:binding.environment,
-      apiVersion:opaque(resolved.apiVersion),region:opaque(resolved.region),method:resolved.method,operation:"createRefund" as const,
+      ...route,operation:"createRefund" as const,
       reference:row.provider_ref,operationId:row.id,originalChargeId:claim.captureId,
       amount:createCanonicalMoney(decodePgInt8(row.amount_minor),row.currency)};
     const wire=encodeProviderAmount(binding.provider,"refund",base.amount);
@@ -734,7 +744,7 @@ export async function dispatchRefund(db:DatabaseClient<DatabaseSchema>,input:Ref
   if(result.observations.length!==1 || result.reviewRequired) return inconclusive(true);
   const proof=correlateObservation(result.observations[0]!,request);
   if(proof.source==="verified_webhook" || !proof.ids.refund || !proof.amount ||
-    proof.outcome==="mismatch" || proof.outcome==="unknown") return inconclusive(true);
+    proof.outcome==="verified_reversal" || proof.outcome==="mismatch" || proof.outcome==="unknown") return inconclusive(true);
   const outcome={verified_success:"succeeded",rejected:"failed",pending:"processing",action_required:"needs_attention"} as const;
   const verifiedOutcome=outcome[proof.outcome];
   // The adapter has correlated the individual refund, not merely an equal amount against the charge.

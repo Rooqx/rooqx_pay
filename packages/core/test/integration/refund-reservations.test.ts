@@ -1,3 +1,5 @@
+import { API_VERSION } from "../../src/infra/providers/paystack/manifest";
+import { rememberRoute } from "../../src/domain/payments/route";
 import { Pool } from "pg";
 import { once } from "node:events";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
@@ -35,20 +37,26 @@ async function transact<T>(work:(tx:RefundTx)=>Promise<T>):Promise<T> {
   if(r.status !== "committed") throw r.error;
   return r.value;
 }
-async function fixture(provider:"stripe"|"paystack"|"flutterwave" = "stripe", merchantRef="123", captureId=id(), terms:object={}, principal="100",existingCustomerId?:string,currency="USD"):Promise<RefundRequest> {
+async function fixture(provider:"stripe"|"paystack"|"flutterwave" = "stripe", merchantRef="123", captureId=id(), terms:object={}, principal="100",existingCustomerId?:string,currency="USD",legacy=false):Promise<RefundRequest> {
   const customerId=existingCustomerId??id(), accountId=id(), orderId=id(), revisionId=id(), sessionId=id(), attemptId=id(), paymentId=id();
   const scope={project_id:projectId,environment:"test"};
   const owned={...scope,customer_id:customerId};
   const now=new Date();
+  const merchant=provider==="paystack" || merchantRef.startsWith("acct_")?merchantRef:id();
   for(const [table,row] of [
     ["customers",{id:customerId,...scope,external_id:id()}],
-    ["merchant_provider_accounts",{id:accountId,...scope,provider,merchant_ref:provider==="paystack" || merchantRef.startsWith("acct_")?merchantRef:id(),verified_at:now}],
+    ["merchant_provider_accounts",{id:accountId,...scope,provider,merchant_ref:merchant,verified_at:now}],
     ["orders",{id:orderId,...owned,external_ref:id()}],
     ["order_revisions",{id:revisionId,...owned,order_id:orderId,revision:1,mode:"payment",amount_minor:principal,currency,terms:JSON.stringify(terms),terms_hash:"synthetic"}],
     ["checkout_sessions",{id:sessionId,...owned,order_id:orderId,revision_id:revisionId,state:"completed",expires_at:now}],
     ["provider_transactions",{id:attemptId,...owned,order_id:orderId,revision_id:revisionId,session_id:sessionId,account_id:accountId,reference:id(),request_hash:"synthetic",state:"succeeded"}],
     ["payments",{id:paymentId,...owned,order_id:orderId,revision_id:revisionId,account_id:accountId,attempt_id:attemptId,amount_minor:principal,currency,status:"succeeded",capture_id:captureId,captured_at:now,refund_status:"none",dispute_status:"none"}]
   ] as const) if(table!=="customers" || !existingCustomerId) await insert(h.client,schema,table,row);
+  if(!legacy) await transact(async tx=>{
+    const p=await tx.db.selectFrom("payments").selectAll().where("id","=",paymentId).executeTakeFirstOrThrow();
+    await rememberRoute(tx,p,{provider,merchantRef:merchant},{region:provider==="stripe"?"US":"NG",method:"card",
+      apiVersion:provider==="stripe"?"2025-03-31.basil":provider==="paystack"?API_VERSION:"v3"},now,"checkout");
+  });
   return {projectId,environment:"test",customerId,paymentId,businessKey:id(),currency,actorRef:"synthetic-operator",destination:"synthetic-store"};
 }
 async function barrier(pid:number) {
@@ -61,7 +69,7 @@ async function barrier(pid:number) {
   throw new Error("Refund lock barrier timed out");
 }
 async function rows(paymentId:string) {
-  return (await h.client.query(`select id,amount_minor::text,status,provider_ref from ${schema}.refunds where payment_id=$1 order by id`,[paymentId])).rows;
+  return (await h.client.query(`select id,amount_minor::text,status,provider_ref,last_error_code from ${schema}.refunds where payment_id=$1 order by id`,[paymentId])).rows;
 }
 test("T03 RED: two independent 60 requests behind an observed payment barrier reserve at most 100",async()=>{
   const f=await fixture();
@@ -140,7 +148,7 @@ test("unknown authorized project returns typed validation before identity insert
   await expect(transact(tx=>reserveRefund(tx,{...f,projectId:id()}))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
 });
 
-async function purchased(policy:boolean=true,principal=100n,units=100n) {
+async function purchased(policy:boolean=true,principal=100n,units=100n,atCapture=false) {
   const scope={projectId,environment:"test" as const}, identity={externalId:id()};
   const customer=await transact(tx=>resolveCustomer(tx,scope,identity,{scope,identity}));
   const binding={...scope,accountId:id(),provider:"stripe" as const,merchantRef:id()};
@@ -153,9 +161,10 @@ async function purchased(policy:boolean=true,principal=100n,units=100n) {
   const orderId=await transact(tx=>createOrder(tx,customer,id())), order={...customer,orderId};
   const revisionId=await transact(tx=>approveRevision(tx,order,{mode:"credits",amountMinor:principal,currency:"USD",terms:{units:units.toString(),reverseUnits:policy}}));
   const sessionId=await transact(tx=>openCheckout(tx,order,revisionId,new Date(Date.now()+120000)));
-  const start=await transact(tx=>claimCheckout(tx,{...order,sessionId,binding,credentialVersion:1}));
+  const route={method:"card" as const,region:"US",apiVersion:"2025-03-31.basil"};
+  const start=await transact(tx=>claimCheckout(tx,{...order,sessionId,binding,credentialVersion:1,...(atCapture?{}:{route})}));
   if(start.kind!=="dispatch") throw Error("Expected purchase dispatch");
-  const settled=await transact(tx=>settleObservation(tx,start.claim,{kind:"capture",captureId:id(),capturedAt:new Date(),
+  const settled=await transact(tx=>settleObservation(tx,start.claim,{kind:"capture",captureId:"ch_"+id().replaceAll("-",""),capturedAt:new Date(),...(atCapture?{route}:{}),
     binding,customerId:customer.customerId,remoteCustomerId:remoteId,reference:start.reference,revisionId,mode:"credits",
     amountMinor:principal,currency:"USD",factKey:id(),source:"lookup",correlationId:id(),generation:start.claim.generation},
     {destination:"synthetic-store",assignee:"synthetic-reviewer"}));
@@ -583,7 +592,7 @@ test("T12 read coordinator holds an unverified refund then recovers the original
   const coordinator=createRefundCoordinator(db,async terms=>{
     expect(terms.reference).toBe(r.provider_ref);
     expect(terms.amount.amountMinor).toBe(60n);
-    const scope={provider:"paystack" as const,merchantRef:"124",environment:"test" as const,apiVersion:"v1"};
+    const scope={provider:"paystack" as const,merchantRef:"124",environment:"test" as const,apiVersion:API_VERSION};
     return {...{scope,region:"NG",method:"card" as const},getRefund:async request=>{
       expect(request.reference).toBe(r.provider_ref);
       expect(request.originalChargeId).toBe(terms.captureId);
@@ -1078,9 +1087,9 @@ test("T12: Stripe real adapter persists the individual pending refund, then exac
   const make=(firstDispatch:boolean)=>stripe({scope,capabilities,credential:{scope,readSecret:()=>"sk_test_synthetic"},
     webhookVersion:scope.apiVersion,readWebhookSecret:()=>"synthetic-signing",
     authorize:request=>({request,deadlineMs:Date.now()+10000,firstDispatch})});
-  let readStatus="succeeded";
+  let readStatus="succeeded", returned:string|null=null;
   const fetch=vi.fn<typeof globalThis.fetch>(async(_url,init)=>Response.json({id:"re_synthetic",object:"refund",created:1700000000,
-    currency:"usd",amount:60,status:init?.method==="POST"?"pending":readStatus,charge:"ch_synthetic",payment_intent:"pi_synthetic",
+    failure_balance_transaction:returned,currency:"usd",amount:60,status:init?.method==="POST"?"pending":readStatus,charge:"ch_synthetic",payment_intent:"pi_synthetic",
     metadata:{reference:r.provider_ref,operation_id:r.id}}));
   vi.stubGlobal("fetch",fetch);
   try {
@@ -1094,8 +1103,7 @@ test("T12: Stripe real adapter persists the individual pending refund, then exac
     expect(fetch.mock.calls.map(call=>call[1]?.method)).toEqual(["POST","GET"]);
     expect(String(fetch.mock.calls[1]![0]).endsWith("/v1/refunds/re_synthetic")).toBe(true);
     expect(new Headers(fetch.mock.calls[0]![1]?.headers).get("Idempotency-Key")).toBe(r.provider_ref);
-    // Shared provider outcome has no verified reversal discriminator; a later failed read
-    // is correctly contradictory, not authoritative correction evidence.
+    // A generic failure alone cannot overturn a confirmed refund.
     readStatus="failed";
     await h.client.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
     await h.client.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '5 seconds' where project_id=$1`,[projectId]);
@@ -1103,6 +1111,16 @@ test("T12: Stripe real adapter persists the individual pending refund, then exac
       {deadline:Date.now()+10000,reserveMs:1000})).toBe("review");
     expect((await rows(f.paymentId))[0].status).toBe("succeeded");
     expect((await h.client.query(`select id from ${schema}.payment_events where refund_id=$1 and kind='refund_reversal_correction'`,[r.id])).rowCount).toBe(0);
+    returned="txn_returned";
+    for(let pass=0;pass<2;pass++){
+      await h.client.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[r.id]);
+      await h.client.query(`update ${schema}.job_leases set started_at=clock_timestamp()-interval '5 seconds' where project_id=$1`,[projectId]);
+      expect(await createRefundCoordinator(db,async()=>({...make(false),region:"US",method:"card"})).observe(f,r.id,
+        {deadline:Date.now()+10000,reserveMs:1000})).toBe("applied");
+      expect((await rows(f.paymentId))[0].status).toBe("reversed");
+      expect((await h.client.query(`select id from ${schema}.payment_events where refund_id=$1 and kind='refund_reversal_correction'`,[r.id])).rowCount).toBe(1);
+      expect(fetch.mock.calls.filter(call=>call[1]?.method==="POST")).toHaveLength(1);
+    }
   } finally {vi.unstubAllGlobals();}
 });
 
@@ -1217,4 +1235,43 @@ test.each(["normal","future","legacy_future","late","partial"] as const)(
   expect(await transact(tx=>recordRefundReversal(tx,f,r.id,evidence))).toBe("replayed");
   expect(await correctionSnapshot(f)).toEqual(corrected);
   expect(await grants()).toEqual(afterGrants);
+});
+
+const original={region:"US",method:"card",apiVersion:"2025-03-31.basil"} as const;
+test.each([{region:"GB"},{method:"bank_transfer" as const},{apiVersion:"vNext"}])("route drift %j blocks first send and fresh recovery",async change=>{
+  const {createRefundCoordinator}=await import("../../src/orchestration/reconciliation/refund");
+  const f=await purchased(true,100n,100n,"method" in change), r=await transact(tx=>reserveRefund(tx,{...f,amountMinor:40n}));
+  const connect=vi.fn(async()=>{throw new Error("unexpected connection");});
+  const changed={...original,...change};
+  const resolve=vi.fn(async()=>({...changed,connect}));
+  await dispatchRefund(db,f,r.id,resolve);
+  expect(resolve).toHaveBeenCalledWith(expect.objectContaining({route:original}));
+  expect(connect).not.toHaveBeenCalled();
+  const facts=await h.client.query(`select facts from ${schema}.payment_events where payment_id=$1 and kind='payment_route'`,[f.paymentId]);
+  expect(facts.rows).toMatchObject([{facts:{route:original}}]);
+  await expect(h.client.query(`update ${schema}.payment_events set facts='{}' where payment_id=$1 and kind='payment_route'`,[f.paymentId])).rejects.toThrow();
+  const getRefund=vi.fn(async()=>{throw Error("unexpected read");});
+  const merchantRef=id();
+  const sent=await fixture("paystack",merchantRef,"12345");
+  const rr=await transact(tx=>reserveRefund(tx,{...sent,amountMinor:40n}));
+  await transact(tx=>claimRefund(tx,sent,rr.id));
+  await h.client.query(`update ${schema}.refunds set lease_until=clock_timestamp()-interval '1 second' where id=$1`,[rr.id]);
+  const saved={region:"NG",method:"card",apiVersion:API_VERSION} as const;
+  const resolver=vi.fn(async()=>({...saved,...change,scope:{provider:"paystack" as const,merchantRef,
+    environment:"test" as const,apiVersion:change.apiVersion??API_VERSION},getRefund}));
+  expect(await createRefundCoordinator(db,resolver).observe(sent,rr.id,{deadline:Date.now()+10000,reserveMs:1000})).toBe("review");
+  expect(resolver).toHaveBeenCalledOnce();
+  expect(getRefund).not.toHaveBeenCalled();
+  expect((await rows(sent.paymentId))[0].last_error_code).toBe("verification_required");
+});
+test("missing original route keeps principal held for review without invoking a resolver",async()=>{
+  const {createRefundCoordinator}=await import("../../src/orchestration/reconciliation/refund");
+  const f=await fixture("paystack","148","12346",{},"100",undefined,"USD",true);
+  const r=await transact(tx=>reserveRefund(tx,f));
+  const resolve=vi.fn(async()=>{throw Error("no route");});
+  expect(await dispatchRefund(db,f,r.id,resolve)).toMatchObject({status:"pending",sent_at:null});
+  expect(await createRefundCoordinator(db,resolve).observe(f,r.id,{deadline:Date.now()+10000,reserveMs:1000})).toBe("review");
+  expect(resolve).not.toHaveBeenCalled();
+  expect((await h.client.query(`select id from ${schema}.adjustment_cases where payment_id=$1 and state='open'`,[f.paymentId])).rowCount).toBe(1);
+  await expect(transact(tx=>reserveRefund(tx,{...f,businessKey:id()}))).rejects.toThrow();
 });

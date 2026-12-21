@@ -154,14 +154,25 @@ and revoked grants stay intact. Reversed history continues to block automatic
 refunds and credit assessments until the reviewed adjustment owner establishes
 the corrected baseline. No units or access are restored automatically.
 
-The shared provider observation contract currently has no authoritative
-individual reversal outcome. A provider/reconciliation owner must add and
-validate that fact before calling this correction entry; a generic rejected
-observation remains contradictory evidence, not a reversal. The original
-capture schema binds account and charge but does not store the original
-method, region or API version. Dispatch persists the trusted resolver's
-qualified values and exact wire identity; historical route provenance and
-recovery qualification remain shared-owner obligations.
+## Group 20 integration
+
+On 21 December 2026 we checked Stripe's [refund lifecycle](https://docs.stripe.com/refunds)
+and [refund fields](https://docs.stripe.com/api/refunds/object). The Basil adapter
+requires an authenticated GET of the exact failed refund with a
+`failure_balance_transaction` identifier. Only a previously confirmed refund
+with matching stored identity and money can change to reversed. Duplicate
+reads reuse the correction identity. Ambiguous failures after success and
+unsupported provider corrections require review. Synthetic tests cover US
+card payments in USD. Merchant qualification remains separate.
+
+Trusted checkout code supplies the selected method, region and API version
+in `StartCheckout.route`. Alternatively, the verifier may supply original
+terms with the first verified capture. Never copy browser fields or infer
+terms from today's merchant defaults. The append-only payment event binds
+those terms to the payment, original attempt and merchant. A conflicting
+capture fails the transaction. Both dispatch and recovery use the stored
+terms and check resolver compatibility before transport. Payments without
+that history require review. No backfill or schema migration is included.
 
 ## Correction 02: keep full-refund access denied during reversal review
 

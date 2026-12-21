@@ -1,3 +1,4 @@
+import { originalRoute, sameRoute, rememberRoute, snapshotRoute, type PaymentRoute } from "../payments/route";
 import { RooqxError } from "../../foundation/errors";
 import { generateReference } from "../../foundation/reference";
 import { encodePgInt8 } from "../../infra/database/codecs";
@@ -11,6 +12,8 @@ const OPEN = ["prepared", "sending", "usable", "uncertain", "review"] as const;
 const NEXT_CHECK_MS = 60_000;
 
 export interface StartCheckout extends SessionScope {
+  /** Trusted server-selected terms. Omission disables automatic refunds unless proven at capture. */
+  route?: PaymentRoute;
   binding: MerchantBinding;
   credentialVersion: number;
 }
@@ -34,6 +37,7 @@ function scopedAttempts(tx: CheckoutTx, scope: SessionScope) {
 /** Claims one dispatch across every revision. Commit before any provider I/O; never resend on timeout. */
 export async function claimCheckout(tx: CheckoutTx, request: StartCheckout): Promise<StartResult> {
   // The selected merchant and credential must not change while the caller waits for a lock.
+  const route = request.route && snapshotRoute(request.route);
   const input = {...snapshotSessionScope(request), binding: {...request.binding}, credentialVersion: request.credentialVersion};
   const {order, session, revision} = await lockCheckout(tx, input);
   let attempt = await scopedAttempts(tx, input).where("session_id", "is not", null)
@@ -97,9 +101,14 @@ export async function claimCheckout(tx: CheckoutTx, request: StartCheckout): Pro
       session_id: session.id, account_id: binding.accountId, reference, request_hash: revision.terms_hash,
       credential_version: input.credentialVersion, request_key: reference, state: "prepared", next_reconcile_at: due
     }).returningAll().executeTakeFirstOrThrow();
-    await preparePayment(tx, input, attempt, revision.amount_minor, revision.currency);
+    const payment = await preparePayment(tx, input, attempt, revision.amount_minor, revision.currency);
+    if (route) await rememberRoute(tx,payment,binding,route,now,"checkout");
   } else {
     if (attempt.account_id !== binding.accountId || attempt.credential_version !== input.credentialVersion) invalid();
+    const [payment] = await lockAttemptPayments(tx,input,attempt.id);
+    if (!payment) invalid();
+    const stored = await originalRoute(tx,payment,binding);
+    if (stored ? !route || !sameRoute(stored,route) : route) invalid();
   }
   const owner = generateUuidV7(), generation = encodePgInt8(BigInt(attempt.generation) + 1n);
   const won = await tx.db.updateTable("provider_transactions").set({state: "sending", generation, lease_owner: owner,

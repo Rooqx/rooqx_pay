@@ -12,6 +12,8 @@ import { decodeProviderAmount, encodeProviderAmount } from "../money";
 import { isStripeRequestKey, routeProvider, validateProviderReference } from "../router";
 import * as schemas from "./schemas";
 
+// Verified 2026-12-21 against https://docs.stripe.com/refunds and https://docs.stripe.com/api/refunds/object
+// GET /v1/refunds/:id, test US card USD. No new merchant capability or live qualification.
 /** Supported v1 API snapshot; events are pinned independently to the Basil endpoint schema. */
 export const STRIPE_API_VERSION = "2025-03-31.basil";
 export const STRIPE_WEBHOOK_VERSION = "2025-03-31.basil";
@@ -256,7 +258,14 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
   function refundEvidence(r: ProviderRequest, d: z.infer<typeof schemas.refund>, source: Observation["source"]): ProviderResult {
     const s = matches(r, d) && d.charge === r.originalChargeId && (!r.resourceId || d.id === r.resourceId) ? status(d.status, "succeeded") : "mismatch";
     const o = observation(r, "refund", source, d.created, { refund: d.id, charge: d.charge, ...(d.payment_intent ? { intent: d.payment_intent } : {}) }, s, d.status);
-    return result(correlateObservation({ ...o, amount: money(d.currency, d.amount, "refund") }, expectation(r, "refund", { charge: id(r.originalChargeId, "ch_"), ...(r.resourceId ? { refund: r.resourceId } : {}) })));
+    // Stripe's failure balance transaction identifies funds returned to the merchant.
+    // A failed status, a cancellation or a charge-level reversal alone is insufficient.
+    const failure = d.failure_balance_transaction;
+    const returned = source === "api_read" && r.operation === "getRefund" && r.resourceId === d.id &&
+      s === "rejected" && d.status === "failed" && failure != null
+      ? {outcome:"verified_reversal" as const, reason:"confirmed" as const,
+        refundReturnId:typeof failure === "string" ? failure : failure.id} : {};
+    return result(correlateObservation({ ...o, ...returned, amount: money(d.currency, d.amount, "refund") }, expectation(r, "refund", { charge: id(r.originalChargeId, "ch_"), ...(r.resourceId ? { refund: r.resourceId } : {}) })));
   }
   function paymentCustomerMatches(d: z.infer<typeof schemas.intent>, expectedCustomer: string | undefined): boolean {
     // A linked intent/charge cannot prove collection for another authorized customer, even if metadata and money match.

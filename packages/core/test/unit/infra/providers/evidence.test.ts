@@ -1,3 +1,4 @@
+import { createCanonicalMoney } from "../../../../src/foundation/money";
 import { describe, expect, it } from "vitest";
 import { correlateObservation, failedRenewal, paystackSigningScheme, stripeTrialFact, unknownStatusDigest } from "../../../../src/infra/providers/contract";
 import type { Observation } from "../../../../src/infra/providers/contract";
@@ -42,4 +43,18 @@ describe("F13 and F14 shared evidence", () => {
 it("quarantines success with the wrong approved amount or currency", () => {
   const payment: Observation = { ...observation, resource: "payment", ids: { payment: "pi_1" }, amount: { kind: "canonical_money", amountMinor: 100n, currency: "NGN" } };
   expect(correlateObservation(payment, { ...expected, resource: "payment" }, undefined, { kind: "canonical_money", amountMinor: 200n, currency: "NGN" })).toMatchObject({ outcome: "mismatch", reason: "amount_mismatch" });
+});
+
+it("accepts a refund return only from a correlated Stripe read of the exact refund",()=>{
+  const ids={charge:"ch_1",refund:"re_1"}, amount=createCanonicalMoney(60n,"USD");
+  const terms={...expected,resource:"refund" as const,ids,amount};
+  const proof:Observation={...observation,...terms,outcome:"verified_reversal",refundReturnId:"txn_1"};
+  expect(correlateObservation(proof,terms).outcome).toBe("verified_reversal");
+  for(const change of [
+    {ids:{...ids,charge:"ch_2"}},{ids:{...ids,refund:"re_2"}},{source:"mutation_reply" as const},
+    {source:"verified_webhook" as const,webhookVersion:"v1"},{merchantRef:"other"},{environment:"live" as const},
+    {amount:createCanonicalMoney(61n,"USD")},{amount:createCanonicalMoney(60n,"NGN")},{refundReturnId:"re_1"}
+  ]) expect(correlateObservation({...proof,...change},terms,"v1").outcome).toBe("mismatch");
+  expect(correlateObservation(proof,{...terms,ids:{charge:"ch_1"}}).outcome).toBe("mismatch");
+  expect(correlateObservation({...proof,provider:"paystack"},{...terms,provider:"paystack"}).outcome).toBe("mismatch");
 });

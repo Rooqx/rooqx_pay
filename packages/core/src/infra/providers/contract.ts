@@ -100,7 +100,7 @@ export type ProviderOperation = "initializeCheckout" | "verifyPayment" | "create
 /** Canonical methods; adapters translate to provider-specific channel names. */
 export type PaymentMethod = "card" | "bank_transfer" | "direct_debit" | "mobile_money";
 /** Certainty and processing state of an observation, independent of business effects. */
-export type ObservationOutcome = "verified_success" | "pending" | "action_required" | "rejected" | "unknown" | "mismatch";
+export type ObservationOutcome = "verified_reversal" | "verified_success" | "pending" | "action_required" | "rejected" | "unknown" | "mismatch";
 
 /** Account and environment are part of every provider operation, not inferred from a resource ID. */
 export interface ProviderScope {
@@ -124,6 +124,8 @@ export interface Observation extends OperationIdentity {
   readonly ids: Readonly<Record<string, string>>;
   readonly resource: "payment" | "refund" | "subscription" | "plan" | "adjustment";
   readonly outcome: ObservationOutcome;
+  /** Individual posted return of refund funds, authenticated by the provider reader. */
+  readonly refundReturnId?: string;
   readonly nextAction: "none" | "verify" | "customer_action" | "review";
   readonly reason: "confirmed" | "processing" | "customer_action" | "declined" | "unknown_status" | "incompatible_schema" | "scope_mismatch" | "amount_mismatch";
   readonly amount?: CanonicalMoney;
@@ -231,7 +233,8 @@ const observationSchema = z.object({
   reference: idString, source: z.enum(["api_read", "mutation_reply", "verified_webhook"]),
   observedAt: instant, effectiveAt: instant, ids: z.partialRecord(resourceIdKey, idString),
   resource: z.enum(["payment", "refund", "subscription", "plan", "adjustment"]),
-  outcome: z.enum(["verified_success", "pending", "action_required", "rejected", "unknown", "mismatch"]),
+  refundReturnId: z.string().regex(/^txn_[a-zA-Z0-9]+$/).max(255).optional(),
+  outcome: z.enum(["verified_reversal", "verified_success", "pending", "action_required", "rejected", "unknown", "mismatch"]),
   nextAction: z.enum(["none", "verify", "customer_action", "review"]),
   reason: z.enum(["confirmed", "processing", "customer_action", "declined", "unknown_status", "incompatible_schema", "scope_mismatch", "amount_mismatch"]),
   amount: moneySchema.optional(), fee: moneySchema.optional(),
@@ -274,9 +277,9 @@ function equalMoney(a: CanonicalMoney, b: CanonicalMoney): boolean {
 }
 
 function validState(evidence: Observation): boolean {
-  const action = { verified_success: "none", pending: "verify", action_required: "customer_action",
+  const action = { verified_reversal: "none", verified_success: "none", pending: "verify", action_required: "customer_action",
     rejected: "none", unknown: "review", mismatch: "review" } as const;
-  const reason = { verified_success: "confirmed", pending: "processing", action_required: "customer_action",
+  const reason = { verified_reversal: "confirmed", verified_success: "confirmed", pending: "processing", action_required: "customer_action",
     rejected: "declined", unknown: "unknown_status", mismatch: "scope_mismatch" } as const;
   return evidence.nextAction === action[evidence.outcome] && (evidence.reason === reason[evidence.outcome] ||
     (evidence.outcome === "mismatch" && (evidence.reason === "incompatible_schema" || evidence.reason === "amount_mismatch")));
@@ -323,7 +326,13 @@ export function correlateObservation(observation: Observation, expected: Correla
   // Charge + amount alone cannot identify an individual Flutterwave refund.
   const refundProven = parsed.success && !!(observation.ids.refund && knownIds.charge && observation.ids.charge === knownIds.charge &&
     (observation.provider !== "flutterwave" || knownIds.refund));
-  const compatible = parsed.success && validState(observation) &&
+  // Only a scoped read of an already identified refund can establish a return of funds.
+  const returnMatches = parsed.success && (observation.outcome === "verified_reversal"
+    ? observation.provider === "stripe" && observation.source === "api_read" &&
+      observation.resource === "refund" && resource === "refund" && !!observation.refundReturnId &&
+      !!knownIds.refund && !!knownIds.charge && !!observation.amount && !!principal && principal.amountMinor > 0n
+    : observation.refundReturnId === undefined);
+  const compatible = parsed.success && returnMatches && validState(observation) &&
     !(routedResource && expected.resource && routedResource !== expected.resource) &&
     !(expected.operation !== undefined && routedResource === undefined && financial && success) &&
     (resource === undefined ? !success : resource === observation.resource) &&

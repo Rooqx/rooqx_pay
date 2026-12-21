@@ -1,3 +1,4 @@
+import type { PaymentRoute } from "../payments/route";
 import type { MerchantBinding } from "../../infra/vault/eligibility";
 import type { OrderScope, SessionScope } from "../checkout/orders";
 
@@ -34,7 +35,7 @@ interface VerifiedBase {
   generation: string;
 }
 export type VerifiedObservation = VerifiedBase & (
-  {kind: "capture"; captureId: string; capturedAt: Date} | {kind: "failure"}
+  {kind: "capture"; captureId: string; capturedAt: Date; route?: PaymentRoute} | {kind: "failure"}
 );
 export interface SettlementPolicy {
   /** Named durable hook destination, not an HTTP URL. */
