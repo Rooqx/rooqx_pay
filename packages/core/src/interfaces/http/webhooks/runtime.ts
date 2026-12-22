@@ -1,3 +1,9 @@
+import { coverAccount, type CaseHistoryReader } from "../../../orchestration/reconciliation/coverage";
+import { createQualifiedCaseHistory, type QualifiedCaseHistoryReader } from "../../../orchestration/reconciliation/case-history";
+import type { BacklogStore } from "../../../orchestration/reconciliation/health";
+import { createStatusReader } from "../../../orchestration/reconciliation/status";
+import { createRecoveryService, recoveryHealth } from "../../../orchestration/reconciliation/service";
+import { createRecoveryHandlers } from "../recovery";
 import { followUpLocalCase } from "../../../orchestration/reconciliation/cases";
 import { sql } from "kysely";
 import type { ObservationTarget, SettlementPolicy } from "../../../domain/settlement";
@@ -15,7 +21,8 @@ import { withFence, type RepairScope } from "../../../orchestration/reconciliati
 import { webhookHandler, type WebhookEndpoint } from "./index";
 
 async function backlog(tx:InboxTx, scope:RepairScope, table:"webhook_events"|"hook_deliveries") {
-  const row=(await sql<{remaining:string;oldest:Date|null}>`SELECT count(*)::text as remaining,min(created_at) as oldest
+  const row=(await sql<{remaining:string;oldest:Date|null}>`SELECT count(*)::text as remaining,min(CASE WHEN state='claimed' THEN coalesce(lease_until,created_at)
+      ELSE coalesce(next_reconcile_at,created_at) END) as oldest
     FROM ${sql.table(table)} WHERE project_id=${scope.projectId} AND environment=${scope.environment} AND
     ((state IN ('pending','failed') AND (next_reconcile_at IS NULL OR next_reconcile_at<=clock_timestamp())) OR
       (state='claimed' AND (lease_until IS NULL OR lease_until<=clock_timestamp())))`.execute(tx.db)).rows[0]!;
@@ -28,12 +35,17 @@ async function backlog(tx:InboxTx, scope:RepairScope, table:"webhook_events"|"ho
 export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   policy:SettlementPolicy;resolvePayment:ResolvePaymentReader;resolveRefund?:ResolveRefundReader;destinations:ReadonlyMap<string,HookHandler>;
   paused:()=>boolean;redisUrl?:string;
+  /** Qualified account history and optional schema-owner backlog persistence. */
+  qualifiedCaseHistory?:QualifiedCaseHistoryReader;
+  /** Legacy trusted transaction fixture seam; real provider sources use qualifiedCaseHistory. */
+  caseHistory?:CaseHistoryReader;backlogStore?:BacklogStore;
   /** Later owners supply actual refund/case, subscription and cleanup processors, not fake empty queues. */
   otherMoney:RepairProcessor;subscriptions:RepairProcessor;cleanup:RepairProcessor;
   /** Read-only refund/lifecycle path must acquire observation-only domain authority. */
   readNonPayment:ReadInbox;
 }) {
   const scope={projectId:input.projectId,environment:input.environment};
+  const history=options.qualifiedCaseHistory?createQualifiedCaseHistory(db,options.policy,options.qualifiedCaseHistory):options.caseHistory;
   const shutdown=new AbortController();
   const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment);
   const refund=options.resolveRefund?createRefundCoordinator(db,options.resolveRefund):undefined;
@@ -41,7 +53,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   const signalAfterCommit=async(deadline:number,signal:AbortSignal)=>{
     try {await hooks.signalDue(deadline,signal);} catch { /* Polling recovers an unavailable accelerator. */ }
   };
-  return {
+  const runtime = {
     /** Raw route acknowledges only durable scoped intake, never a financial effect. */
     webhook(endpoint:Omit<WebhookEndpoint,"persist">) {
       if(endpoint.binding.projectId!==scope.projectId || endpoint.binding.environment!==scope.environment) throw new RooqxError("VALIDATION_ERROR");
@@ -49,10 +61,10 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
       return (request:Request)=>shutdown.signal.aborted?Promise.resolve(new Response(null,{status:503})):handler(request);
     },
     /** Server-authorized return path; caller owns token/permission checks and public status projection. */
-    async observe(target:ObservationTarget,deadline:number,signal:AbortSignal) {
+    async observe(target:ObservationTarget,deadline:number,signal:AbortSignal,statusOnly=false) {
       if(target.projectId!==scope.projectId || target.environment!==scope.environment) throw new RooqxError("VALIDATION_ERROR");
       const cancellation=AbortSignal.any([shutdown.signal,signal]);
-      const result=await payment.observe(target,{deadline,reserveMs:1000,signal:cancellation});
+      const result=await payment.observe(target,{deadline,reserveMs:1000,signal:cancellation,statusOnly});
       if(result==="applied" || result==="review") await signalAfterCommit(deadline,cancellation);
       return result;
     },
@@ -100,12 +112,17 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
               error:result==="review"?"review":result==="retry" || result==="busy"?"unavailable":result==="rate_limited"?"rate_limited":null};
           }
           if(item.kind==="case") {
-            const result=await c.commit(tx=>followUpLocalCase(tx,scope,item.id,options.policy.destination));
+            const result=await c.commit(tx=>followUpLocalCase(tx,scope,item.id,options.policy.destination,!!history?.revisitCase && item.provider_due));
+            if(result==="revisit" && history?.revisitCase) {
+              const counts=await history.revisitCase(c,item.id);
+              await signalAfterCommit(c.deadline,c.signal);
+              return counts;
+            }
             if(result==="review") {
               await signalAfterCommit(c.deadline,c.signal);
               return {processed:1,healed:0,skipped:0,error:"review"};
             }
-            if(result==="stale") return {processed:0,healed:0,skipped:1,error:null};
+            if(result==="stale" || result==="later") return {processed:0,healed:0,skipped:1,error:result==="later"?"unavailable":null};
           }
           if(item.kind!=="payment") return options.otherMoney.work(c);
           const target=await committed(db,async tx=>{
@@ -130,8 +147,19 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
         backlog:()=>committed(db,tx=>backlog(tx,scope,"hook_deliveries"))
       },
       subscriptions:options.subscriptions,cleanup:options.cleanup
-    },{...budget,signal:AbortSignal.any([shutdown.signal,...(budget.signal?[budget.signal]:[])])});
+    },{...budget,coverage:c=>coverAccount(db,c,options.policy.assignee,history),
+      ...(options.backlogStore?{backlogStore:options.backlogStore}:{}),signal:AbortSignal.any([shutdown.signal,...(budget.signal?[budget.signal]:[])])});
     },
     start:hooks.start,async close(){shutdown.abort();await hooks.close();}
+  };
+  const reconcile=createRecoveryService(runtime.sweep);
+  return {...runtime,reconcile,
+    /** Host supplies the independent status-rate key and actual trusted client address. */
+    recoveryRoutes(config:{cronSecret?:string;vercelSecret?:string;rateKey:Buffer;pullVerifyOnStatus:boolean;clientIp(request:Request):string}) {
+      return createRecoveryHandlers({...config,reconcile,status:createStatusReader(db,scope,
+        {rateKey:config.rateKey,pullVerifyOnStatus:config.pullVerifyOnStatus,observe:(target,deadline,signal)=>runtime.observe(target,deadline,signal,true)})});
+    },
+    /** Shared doctor and dashboard health, using the host's configured cadence. */
+    recoveryHealth:(expectedIntervalMs:number)=>recoveryHealth(db,scope,expectedIntervalMs,options.backlogStore)
   };
 }

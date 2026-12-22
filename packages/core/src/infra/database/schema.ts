@@ -522,6 +522,9 @@ export interface JobLeasesTable {
   last_success_at: Timestamp | null;
   last_error_code: string | null;
   generation: ColumnType<string, string | undefined, string>;
+  backlog_measured_at: Timestamp | null;
+  backlog_oldest_due_at: Timestamp | null;
+  backlog_remaining: Int8 | null;
   lease_owner: string | null;
   lease_until: Timestamp | null;
 }

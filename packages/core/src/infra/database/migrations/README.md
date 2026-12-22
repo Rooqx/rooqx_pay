@@ -1,4 +1,6 @@
-# Migration 001: internal installer contract
+# Internal installer contract
+
+Import `installationMigrations` from `002_recovery_backlog.ts` for fresh installs and upgrades. Version 2 adds nullable scoped sweep backlog measurements and only runtime column UPDATE grants. Existing samples are unknown; failed migration transactions roll back DDL and history together. Do not edit applied migration definitions.
 
 `createInitialMigration(roles)` defines version 1, `001_init`, for the unchanged
 `runMigrations` installer. This is an internal source consumer, with no SDK export
@@ -18,7 +20,7 @@ const authority = createMigrationAuthority({
 });
 try {
   const result = await runMigrations({
-    authority, migrations: [createInitialMigration(roles)], lockTimeoutMs: 10_000
+    authority, migrations: installationMigrations(roles), lockTimeoutMs: 10_000
   });
   // Inspect the explicit result; an unknown commit requires reconciliation.
 } finally {

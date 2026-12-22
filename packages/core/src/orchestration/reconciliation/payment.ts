@@ -18,6 +18,7 @@ import { withFence, type RepairLease } from "./leases";
 export interface PaymentReadTerms {
   target: ObservationTarget;
   binding: MerchantBinding;
+  readable:boolean;
   reference: string;
   amount: CanonicalMoney;
   revisionId: string;
@@ -42,9 +43,9 @@ async function termsFor(tx: InboxTx, target: ObservationTarget): Promise<Payment
     .where("customer_id","=",target.customerId).where("order_id","=",target.orderId)
     .where("session_id","=",target.sessionId).where("id","=",target.attemptId).executeTakeFirst();
   if (!a) return;
-  const account = await tx.db.selectFrom("merchant_provider_accounts").select(["provider","merchant_ref"])
+  const account = await tx.db.selectFrom("merchant_provider_accounts").select(["provider","merchant_ref","verified_at","disabled_at"])
     .where("project_id","=",target.projectId).where("environment","=",target.environment)
-    .where("id","=",a.account_id).where("verified_at","is not",null).executeTakeFirst();
+    .where("id","=",a.account_id).executeTakeFirst();
   const revision = await tx.db.selectFrom("order_revisions").selectAll()
     .where("project_id","=",target.projectId).where("environment","=",target.environment)
     .where("customer_id","=",target.customerId).where("order_id","=",target.orderId).where("id","=",a.revision_id).executeTakeFirst();
@@ -52,7 +53,7 @@ async function termsFor(tx: InboxTx, target: ObservationTarget): Promise<Payment
   const customer = await tx.db.selectFrom("customer_provider_links").select("remote_id")
     .where("project_id","=",target.projectId).where("environment","=",target.environment)
     .where("account_id","=",a.account_id).where("customer_id","=",target.customerId).executeTakeFirst();
-  return {target, binding:{projectId:target.projectId,environment:target.environment,accountId:a.account_id,
+  return {target,readable:account.verified_at!==null && account.disabled_at===null, binding:{projectId:target.projectId,environment:target.environment,accountId:a.account_id,
     provider:account.provider,merchantRef:account.merchant_ref},reference:a.reference,
     amount:createCanonicalMoney(BigInt(revision.amount_minor),revision.currency),revisionId:revision.id,mode:revision.mode,
     generation:a.generation,remoteCustomerId:customer?.remote_id??null,
@@ -84,16 +85,21 @@ async function schedule(tx:InboxTx,terms:PaymentReadTerms,completion:Completion,
     }
   }
   if(error==="verification_required") {
-    // A mismatched authenticated read owns an assigned local case, without asserting
+    // Unsupported, mismatched or aged reads need an assigned case without asserting
     // captured money. A provisional payment already exists for a claimed checkout.
     const provisional=payments.find(p=>p.capture_id===null && p.account_id===attempt.account_id) ??
       payments.find(p=>p.account_id===attempt.account_id);
-    if(completion==="review" && provisional) {
-      await tx.db.insertInto("adjustment_cases").values({id:generateUuidV7(),project_id:target.projectId,environment:target.environment,
+    if(provisional) {
+      const created=await tx.db.insertInto("adjustment_cases").values({id:generateUuidV7(),project_id:target.projectId,environment:target.environment,
         customer_id:target.customerId,account_id:attempt.account_id,payment_id:provisional.id,kind:"payment_read_review",
-        case_ref:"payment-read:"+attempt.id,state:"open",assigned_to:policy.assignee,deadline:new Date(now.getTime()+72*3600000),
-        next_reconcile_at:now,last_error_code:error})
-        .onConflict(c=>c.columns(["project_id","environment","account_id","kind","case_ref"]).doNothing()).execute();
+        case_ref:"payment-read:"+attempt.id,state:"open",assigned_to:policy.assignee,deadline:new Date(first+72*3600000),
+        next_reconcile_at:new Date(now.getTime()+24*3600000),last_error_code:error})
+        .onConflict(c=>c.columns(["project_id","environment","account_id","kind","case_ref"]).doNothing()).returning("id").executeTakeFirst();
+      // The payment review hook below already notifies the assignee at the deadline.
+      // Do not enqueue a duplicate overdue case in the same sweep and starve other aged rows.
+      if(created && plan.escalate) await tx.db.insertInto("audit_logs").values({id:generateUuidV7(),project_id:target.projectId,
+        environment:target.environment,action:"case.review.overdue",actor_ref:policy.assignee,resource_ref:created.id,
+        command_ref:null,correlation_id:generateUuidV7(),reason_code:error,outcome:"recorded"}).execute();
     }
     const prior=await tx.db.selectFrom("audit_logs").select("id").where("project_id","=",target.projectId)
       .where("environment","=",target.environment).where("resource_ref","=",attempt.id).where("action","=","payment.read.review").executeTakeFirst();
@@ -121,6 +127,9 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
   const policy = {...routing};
   async function read(terms: PaymentReadTerms, budget: {deadline:number;signal:AbortSignal}, hint?: Hint): Promise<Reconciliation> {
     if (budget.signal.aborted || Date.now() >= budget.deadline) return {kind:"retry"};
+    // Keep the known local binding even when credentials are no longer eligible.
+    // Assign review for this item instead of aborting every other account's sweep.
+    if(!terms.readable) return {kind:"review"};
     const adapter = await resolve(structuredClone(terms),budget);
     if(adapter.followUpMs!==undefined) {
       if(!Number.isSafeInteger(adapter.followUpMs) || adapter.followUpMs<=0 || adapter.followUpMs>365*86400000) return {kind:"review"};
@@ -132,7 +141,7 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
         (hint && hint.apiVersion !== scope.apiVersion)) return {kind:"review"};
     const resourceId = binding.provider === "stripe" ? terms.remoteSessionId ?? hint?.ids.session ?? terms.remoteIntentId ?? hint?.ids.intent : undefined;
     // Stripe has no reference-only verification endpoint. Retain the unresolved attempt for a later signed hint.
-    if (binding.provider === "stripe" && !resourceId) return {kind:"retry"};
+    if (binding.provider === "stripe" && !resourceId) return {kind:"review"};
     if (budget.signal.aborted || Date.now() >= budget.deadline) return {kind:"retry"};
     const result = await adapter.verifyPayment({...scope,reference,amount,operation:"verifyPayment",operationId:target.attemptId,region:adapter.region,method:adapter.method,
       ...(resourceId ? {resourceId} : {})});
@@ -202,7 +211,7 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
   }
   return {readInbox,coordinate,
     /** Pull and cron use the same attempt lease, trusted read, and application transaction. */
-    async observe(input: ObservationTarget, options:{deadline:number;reserveMs:number;signal?:AbortSignal;job?:RepairLease;reviewOnly?:boolean}) {
+    async observe(input: ObservationTarget, options:{deadline:number;reserveMs:number;signal?:AbortSignal;job?:RepairLease;reviewOnly?:boolean;statusOnly?:boolean}) {
       const target = {...input};
       const terms = await committed(db,tx=>termsFor(tx,target));
       if (!terms) throw new RooqxError("VALIDATION_ERROR");
@@ -217,12 +226,32 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
       const reviewed=await (options.job?withFence(db,[options.job],reviewWork):committed(db,reviewWork));
       if(options.reviewOnly) return reviewed?"review":"busy";
       const state:{completion:Completion|"rate_limited"}={completion:"retry"};
+      let eligibleForStatus=true;
       const result = await observeResource<Reconciliation>(db,target,{accountId:terms.binding.accountId,kind:"payment",originalId:target.attemptId},options,
-        async budget=>({kind:"verified",value:await read(terms,budget)}),
+        async budget=>{
+          if(options.statusOnly) {
+            // Polling does not initiate reads for terminal presentations. Cron can still
+            // discover late captures after expiry or cancellation.
+            const eligible=await committed(db,async tx=>{
+              const session=await tx.db.selectFrom("checkout_sessions").select(["id","expires_at"])
+                .where("project_id","=",target.projectId).where("environment","=",target.environment)
+                .where("id","=",target.sessionId).where("customer_id","=",target.customerId)
+                .where("order_id","=",target.orderId).where("state","=","open").executeTakeFirst();
+              const attempt=await tx.db.selectFrom("provider_transactions").select("state")
+                .where("project_id","=",target.projectId).where("environment","=",target.environment)
+                .where("id","=",target.attemptId).executeTakeFirst();
+              return !!session && session.expires_at>await tx.readClockTimestamp() && !!attempt && ["sending","usable","uncertain","review","superseded"].includes(attempt.state);
+            });
+            if(!eligible) {eligibleForStatus=false;return {kind:"verified",value:{kind:"retry"}};}
+          }
+          return {kind:"verified",value:await read(terms,budget)};
+        },
         async (tx,result)=>{
+          if(!eligibleForStatus) return;
           if (result.kind !== "verified") {
             if(result.kind==="rate_limited") state.completion="rate_limited";
-            await schedule(tx,terms,"retry",policy,false,result.kind==="rate_limited"?result.retryAfterMs:0);return;
+            if(result.kind==="review") state.completion="review";
+            await schedule(tx,terms,result.kind==="review"?"review":"retry",policy,false,result.kind==="rate_limited"?result.retryAfterMs:0);return;
           }
           const action = result.value;
           if (action.kind === "payment") state.completion = await applyPaymentRead(tx,{project_id:target.projectId,environment:target.environment,

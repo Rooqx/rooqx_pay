@@ -182,3 +182,154 @@ test("ready discovery respects both released admission gaps and their expiry",as
   await h.client.query(`UPDATE ${schema}.job_leases SET started_at=clock_timestamp()-interval '4 seconds' WHERE id=ANY($1::uuid[])`,[[a!.id,r!.id]]);
   expect(new Set((await ready()).map(row=>row.id))).toEqual(new Set([account,resource,eligible].map(row=>row.d.claim.attemptId)));
 });
+
+import { checkoutCapabilityDigest } from "../../../src/orchestration/reconciliation/status";
+import { randomBytes } from "node:crypto";
+
+test("T26 four capability aliases and cron share a ten-second read, then terminal status never verifies",async()=>{
+  const {binding,d}=await seed("test");
+  const tokens=Array.from({length:4},()=>randomBytes(32).toString("base64url"));
+  const scope={projectId,environment:"test" as const};
+  for(const token of tokens) await insert(h.client,schema,"checkout_tokens",{id:id(),project_id:projectId,environment:"test",
+    session_id:d.claim.sessionId,token_hash:checkoutCapabilityDigest(token),expires_at:new Date(Date.now()+120000)});
+  await h.client.query(`UPDATE ${schema}.provider_transactions SET next_reconcile_at=NULL WHERE id=$1`,[d.claim.attemptId]);
+  let entered!:()=>void,release!:()=>void,reads=0;
+  const started=new Promise<void>(r=>{entered=r;});
+  const barrier=new Promise<void>(r=>{release=r;});
+  const providerScope={provider:"paystack",merchantRef:binding.merchantRef,environment:"test",apiVersion:"v1"} as const;
+  const capture=id();
+  const noop={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
+  const runtime=slice2Runtime(db,scope,{policy:{destination:"synthetic",assignee:"operator"},
+    resolvePayment:async()=>({scope:providerScope,region:"NG",method:"card",verifyPayment:async request=>{
+      expect(request.reference).toBe(d.reference);reads++;entered();await barrier;
+      const at=Date.now();
+      return {observations:[{...providerScope,reference:d.reference,resource:"payment",source:"api_read",schemaVersion:1,
+        observedAt:at,effectiveAt:at,ids:{charge:capture,payment:capture},outcome:"verified_success",reason:"confirmed",nextAction:"none",
+        amount:{kind:"canonical_money",amountMinor:100n,currency:"USD"}}]};
+    }}),destinations:new Map(),paused:()=>false,otherMoney:noop,subscriptions:noop,cleanup:noop,
+    readNonPayment:async()=>({kind:"review"})});
+  const routes=runtime.recoveryRoutes({rateKey:Buffer.alloc(32,1),pullVerifyOnStatus:true,clientIp:()=>"192.0.2.2",
+    cronSecret:"synthetic-cron",vercelSecret:"synthetic-vercel"});
+  const status=(token:string)=>routes.status(new Request("https://example.invalid/status"),token);
+  const first=status(tokens[0]!);
+  try {
+    await started;
+    const losers=await Promise.all(tokens.slice(1).map(status));
+    for(const response of losers) expect(await response.json()).toEqual({state:"pending",pollAfterMs:3000});
+    await routes.cron(new Request("https://example.invalid/cron",{method:"POST",headers:{authorization:"Bearer synthetic-cron"}}));
+    expect(reads).toBe(1);
+    expect(await h.client.query(`SELECT id FROM ${schema}.purchase_receipts WHERE order_id=$1`,[d.claim.orderId])).toMatchObject({rowCount:0});
+    // A real elapsed ten-second provider read, with a deterministic barrier for competing callers.
+    await new Promise(resolve=>setTimeout(resolve,10000));
+  } finally {release();}
+  try {
+    expect(await (await first).json()).toEqual({state:"completed",pollAfterMs:null});
+    expect(await (await status(tokens[1]!)).json()).toEqual({state:"completed",pollAfterMs:null});
+    expect(reads).toBe(1);
+    expect(await h.client.query(`SELECT id FROM ${schema}.purchase_receipts WHERE order_id=$1`,[d.claim.orderId])).toMatchObject({rowCount:1});
+    const unknown=await status(randomBytes(32).toString("base64url"));
+    await h.client.query(`UPDATE ${schema}.checkout_tokens SET expires_at=clock_timestamp()-interval '1 second' WHERE token_hash=$1`,[checkoutCapabilityDigest(tokens[2]!)]);
+    const expired=await status(tokens[2]!);
+    expect([unknown.status,await unknown.text()]).toEqual([expired.status,await expired.text()]);
+    for(let i=0;i<18;i++) expect((await status(tokens[1]!)).status).toBe(200);
+    expect((await status(tokens[1]!)).status).toBe(429);
+    expect(reads).toBe(1);
+  } finally {await runtime.close();}
+},30000);
+
+import { RooqxError } from "../../../src/foundation/errors";
+
+test("T11 local scheduler alone recovers a lost reply by original reference; unsupported stays assigned",async()=>{
+  const recoverable=await seed("test"), unsupported=await seed("test");
+  const scope={projectId,environment:"test" as const};
+  const ids=[recoverable.d.claim.attemptId,unsupported.d.claim.attemptId];
+  await h.client.query(`UPDATE ${schema}.provider_transactions SET next_reconcile_at=NULL WHERE id=ANY($1::uuid[])`,[ids]);
+  let outage=true,reads=0;
+  const noop={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
+  const capture=id();
+  const runtime=slice2Runtime(db,scope,{policy:{destination:"synthetic",assignee:"review-operator"},
+    resolvePayment:async terms=>{
+      if(terms.target.attemptId===unsupported.d.claim.attemptId) throw new RooqxError("UNSUPPORTED_CAPABILITY");
+      expect(terms.reference).toBe(recoverable.d.reference);
+      const providerScope={provider:"paystack",environment:"test",merchantRef:recoverable.binding.merchantRef,apiVersion:"v1"} as const;
+      return {scope:providerScope,region:"NG",method:"card",verifyPayment:async request=>{
+        reads++;expect(request.reference).toBe(recoverable.d.reference);
+        if(outage) throw new Error("synthetic outage");
+        const at=Date.now();
+        return {observations:[{...providerScope,resource:"payment",source:"api_read",schemaVersion:1,
+          reference:recoverable.d.reference,observedAt:at,effectiveAt:at,ids:{charge:capture,payment:capture},
+          outcome:"verified_success",reason:"confirmed",nextAction:"none",amount:{kind:"canonical_money",currency:"USD",amountMinor:100n}}]};
+      }};
+    },destinations:new Map([["synthetic",async()=>{}]]),paused:()=>false,otherMoney:noop,subscriptions:noop,cleanup:noop,
+    readNonPayment:async()=>({kind:"review"})});
+  try {
+    expect((await runtime.recoveryHealth(60000)).healthy).toBe(false);
+    expect((await runtime.reconcile()).partialFailures).toBeGreaterThan(0);
+    expect((await runtime.recoveryHealth(60000)).lastSuccessAt).toBeNull();
+    const state=await h.client.query(`SELECT state,next_reconcile_at FROM ${schema}.provider_transactions WHERE id=$1`,[recoverable.d.claim.attemptId]);
+    expect(state.rows[0]).toMatchObject({state:"sending",next_reconcile_at:expect.any(Date)});
+    expect(await h.client.query(`SELECT id FROM ${schema}.adjustment_cases WHERE project_id=$1 AND assigned_to='review-operator'`,[projectId])).toMatchObject({rowCount:1});
+    outage=false;
+    // Move the fixture to its next due checkpoint without waiting five real minutes.
+    await h.client.query(`UPDATE ${schema}.provider_transactions SET next_reconcile_at=clock_timestamp() WHERE id=$1`,[recoverable.d.claim.attemptId]);
+    await h.client.query(`UPDATE ${schema}.payments SET next_reconcile_at=clock_timestamp() WHERE attempt_id=$1`,[recoverable.d.claim.attemptId]);
+    await h.client.query(`UPDATE ${schema}.job_leases SET started_at=clock_timestamp()-interval '4 seconds' WHERE project_id=$1`,[projectId]);
+    expect((await runtime.reconcile()).healed).toBeGreaterThanOrEqual(1);
+    await runtime.reconcile();
+    expect(reads).toBe(2);
+    expect(await h.client.query(`SELECT id FROM ${schema}.purchase_receipts WHERE order_id=$1`,[recoverable.d.claim.orderId])).toMatchObject({rowCount:1});
+    expect(await h.client.query(`SELECT id FROM ${schema}.purchase_receipts WHERE order_id=$1`,[unsupported.d.claim.orderId])).toMatchObject({rowCount:0});
+  } finally {await runtime.close();}
+},30000);
+
+import { createStatusReader } from "../../../src/orchestration/reconciliation/status";
+
+test("status capability scope, disabled pull, revoked token and per-IP admission are enforced",async()=>{
+  const {d}=await seed("test");
+  const token=randomBytes(32).toString("base64url"),digest=checkoutCapabilityDigest(token)!;
+  const scope={projectId,environment:"test" as const};
+  await insert(h.client,schema,"checkout_tokens",{id:id(),project_id:projectId,environment:"test",session_id:d.claim.sessionId,
+    token_hash:digest,expires_at:new Date(Date.now()+120000)});
+  let reads=0;
+  const options={rateKey:Buffer.alloc(32,2),pullVerifyOnStatus:false,observe:async()=>{reads++;}};
+  const reader=createStatusReader(db,scope,options);
+  const foreign=createStatusReader(db,{...scope,environment:"live"},options);
+  const signal=new AbortController().signal;
+  expect(await foreign(token,"192.0.2.3",signal)).toEqual({state:"denied"});
+  expect(await reader(token,"192.0.2.3",signal)).toEqual({state:"pending",pollAfterMs:3000});
+  expect(reads).toBe(0);
+  await h.client.query(`UPDATE ${schema}.checkout_tokens SET revoked_at=clock_timestamp() WHERE token_hash=$1`,[digest]);
+  expect(await reader(token,"192.0.2.3",signal)).toEqual({state:"denied"});
+  for(let i=0;i<58;i++) expect(await reader("malformed","192.0.2.3",signal)).toEqual({state:"denied"});
+  expect(await reader("malformed","192.0.2.3",signal)).toEqual({state:"limited"});
+  expect(await reader("malformed","192.0.2.4",signal)).toEqual({state:"denied"});
+},30000);
+
+test("F19 unresolved dispute review remains scheduled and overdue notification is idempotent",async()=>{
+  const {binding,d}=await seed("test");
+  const scope={projectId,environment:"test" as const};
+  const payment=await committed(db,tx=>tx.db.selectFrom("payments").select(["id","customer_id"])
+    .where("attempt_id","=",d.claim.attemptId).executeTakeFirstOrThrow());
+  const caseId=id(),deadline=new Date(Date.now()-60000);
+  await insert(h.client,schema,"adjustment_cases",{id:caseId,project_id:projectId,environment:"test",account_id:binding.accountId,
+    customer_id:payment.customer_id,payment_id:payment.id,kind:"dispute",case_ref:"synthetic-dispute",state:"review",assigned_to:"operator",
+    amount_minor:"100",currency:"USD",deadline,next_reconcile_at:null});
+  await h.client.query(`UPDATE ${schema}.provider_transactions SET next_reconcile_at=clock_timestamp()+interval '1 hour' WHERE id=$1`,[d.claim.attemptId]);
+  await h.client.query(`UPDATE ${schema}.payments SET next_reconcile_at=clock_timestamp()+interval '1 hour' WHERE attempt_id=$1`,[d.claim.attemptId]);
+  const noop={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
+  const runtime=slice2Runtime(db,scope,{policy:{destination:"synthetic",assignee:"operator"},
+    resolvePayment:async()=>{throw new Error("Unexpected provider read");},destinations:new Map([["synthetic",async()=>{}]]),
+    paused:()=>false,otherMoney:noop,subscriptions:noop,cleanup:noop,readNonPayment:async()=>({kind:"review"})});
+  try {
+    expect(await committed(db,tx=>dueCandidates(tx,scope,"money",25))).toContainEqual(expect.objectContaining({id:caseId,kind:"case"}));
+    const result=await runtime.reconcile();
+    expect(result.processed).toBeGreaterThanOrEqual(1);
+    const row=await committed(db,tx=>tx.db.selectFrom("adjustment_cases").selectAll().where("id","=",caseId).executeTakeFirstOrThrow());
+    expect(row).toMatchObject({state:"review",resolution:null,assigned_to:"operator",deadline,last_error_code:"verification_required"});
+    expect(row.next_reconcile_at!.getTime()).toBeGreaterThan(Date.now());
+    await runtime.reconcile();
+    expect(await h.client.query(`SELECT id FROM ${schema}.audit_logs WHERE resource_ref=$1 AND action='case.review.overdue'`,[caseId])).toMatchObject({rowCount:1});
+    expect((await runtime.recoveryHealth(60000)).healthy).toBe(true);
+    expect(await h.client.query(`SELECT id FROM ${schema}.purchase_receipts WHERE order_id=$1`,[d.claim.orderId])).toMatchObject({rowCount:0});
+  } finally {await runtime.close();}
+},30000);

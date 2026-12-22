@@ -1,5 +1,6 @@
 import { Pool, type Client, type PoolClient } from "pg";
 import { expect } from "vitest";
+import { installationMigrations } from "../../src/infra/database/migrations/002_recovery_backlog";
 import { createInitialMigration } from "../../src/infra/database/migrations/001_init";
 import { createMigrationAuthority, runMigrations } from "../../src/infra/database/migrations/runner";
 import type { InstallationRoles } from "../../src/infra/database/migrations/grants";
@@ -28,12 +29,12 @@ export function ownerPool(h: PostgresHarness): Pool {
   return new Pool({connectionString: h.databaseUrl, max: 1, options: `-c role=${roles.owner}`});
 }
 
-/** Installs actual version 1 and closes both the authority and externally owned pool on every path. */
-export async function install(h: PostgresHarness, schema = "rooqx_pay"): Promise<void> {
+/** Installs actual current migration sequence and closes both the authority and externally owned pool on every path. */
+export async function install(h: PostgresHarness, schema = "rooqx_pay", initialOnly=false): Promise<void> {
   const pool = ownerPool(h);
   const authority = createMigrationAuthority({pool, schema, expectedOwner: roles.owner});
   try {
-    const result = await runMigrations({authority, migrations: [createInitialMigration(roles)]});
+    const result = await runMigrations({authority, migrations: initialOnly?[createInitialMigration(roles)]:installationMigrations(roles)});
     expect(result.status).toBe("applied");
   } finally {
     await authority.close();

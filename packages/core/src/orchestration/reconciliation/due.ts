@@ -40,7 +40,7 @@ function discovery(scope:RepairScope,workClass:"money"|"subscriptions") {
       CASE WHEN NOT EXISTS (SELECT 1 FROM audit_logs l WHERE l.project_id=c.project_id AND l.environment=c.environment
         AND l.resource_ref=c.id::text AND l.action='case.review.overdue') THEN deadline ELSE 'infinity'::timestamptz END
     FROM adjustment_cases c WHERE project_id=${scope.projectId} AND environment=${scope.environment}
-      AND state='open'
+      AND state IN ('open','review') AND resolution IS NULL
   `:sql`
     SELECT 'subscription' AS kind,id,account_id,remote_id AS original_id,
       least(coalesce(next_reconcile_at,created_at),coalesce(trial_end,'infinity'::timestamptz),

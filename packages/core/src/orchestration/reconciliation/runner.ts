@@ -1,3 +1,4 @@
+import { installedBacklogStore, type BacklogStore } from "./health";
 import { RooqxError } from "../../foundation/errors";
 import { acquireLease, releaseLease, heartbeat, withFence, type RepairDb, type RepairScope, type RepairTx, type RepairError, type RepairLease } from "./leases";
 import { awaitCancellation, workWindow } from "./policy";
@@ -31,6 +32,9 @@ export type RepairProcessors = Record<RepairClass,RepairProcessor>;
 export interface RepairReport extends ReportCounts {
   acquired:boolean;remaining:number|null;backlogAgeMs:number|null;durationMs:number;
   byClass:Record<RepairClass,ReportCounts>;
+  coverageError?:RepairError|null;
+  /** History admissions use money quota, but keep coverage counts and health distinct. */
+  coverageCounts?:ReportCounts;
 }
 
 const jobKey="repair:sweep";
@@ -41,11 +45,11 @@ function validCounts(result:WorkCounts,limit:number):boolean {
     [null,"partial_failure","deadline","unavailable","rate_limited","review"].includes(result.error);
 }
 
-/** Trusted server entry point. At most 25 one-item admissions, with five reserved per class.
+/** Trusted server entry point. At most 25 admissions, five reserved per class before redistribution.
  * Processors own row claims, due-time updates, and settlement; no second settlement path here.
  */
 export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairProcessors,
-  options:{deadline:number;requestMs:number;reserveMs:number;signal?:AbortSignal}):Promise<RepairReport> {
+  options:{deadline:number;requestMs:number;reserveMs:number;signal?:AbortSignal;coverage?:(context:WorkContext)=>Promise<WorkCounts>;backlogStore?:BacklogStore}):Promise<RepairReport> {
   const scope={...input}, started=Date.now(), {deadline,requestMs,reserveMs}=options;
   const lastStart=workWindow(started,deadline,requestMs,reserveMs);
   const byClass=Object.fromEntries(repairClasses.map(k=>[k,blank()])) as RepairReport["byClass"];
@@ -69,13 +73,22 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
   const order=repairClasses.map((_,i)=>repairClasses[(first+i)%repairClasses.length]!);
   const empty=new Set<RepairClass>();
   let admissions=0;
+  const maxAdmissions=25;
+  let coveragePending=!!options.coverage,moneyAttempted=false;
+  // Persisted generation alternates the first money opportunity across restarts.
+  // No separate history quota or in-memory toggle can starve real money.
+  const historyFirst=BigInt(lease.generation)%2n===0n;
   const canStart=()=>!signal.aborted && Date.now()<lastStart;
-  async function work(kind:RepairClass) {
+  async function work(kind:RepairClass|"coverage") {
+    try {await withFence(db,[lease],async()=>{});}
+    catch {controller.abort();return;}
+    if(!canStart() || admissions>=maxAdmissions) return;
     admissions++;
     const attemptDeadline=Math.min(deadline-reserveMs,Date.now()+requestMs);
     const attemptSignal=AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,attemptDeadline-Date.now()))]);
     try {
-      const result=await awaitCancellation(processors[kind].work({...scope,job:lease,limit:1,deadline:attemptDeadline,signal:attemptSignal,
+      const processor=kind==="coverage"?options.coverage!:processors[kind].work.bind(processors[kind]);
+      const result=await awaitCancellation(processor({...scope,job:lease,limit:1,deadline:attemptDeadline,signal:attemptSignal,
         commit:callback=>withFence(db,[lease],async tx=>{
           if(attemptSignal.aborted || Date.now()>=attemptDeadline) throw new RooqxError("OUTCOME_UNKNOWN");
           const result=await callback(tx);
@@ -83,6 +96,13 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
           return result;
         })}),attemptSignal);
       if (!validCounts(result,1)) throw new RooqxError("VALIDATION_ERROR");
+      if(kind==="coverage") {
+        report.coverageError=result.error??((result.deferred??0)>0?"deadline":null);
+        report.coverageCounts={...result,deferred:result.deferred??0};
+        // Only verified idle discovery is free; unknown/failed work consumes a slot.
+        if(result.processed+result.skipped+(result.deferred??0)===0 && !report.coverageError) admissions--;
+        return;
+      }
       const counts=byClass[kind];
       counts.processed+=result.processed;counts.healed+=result.healed;counts.skipped+=result.skipped;
       const deferred=result.deferred??0;
@@ -92,8 +112,22 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
       // Budget cannot improve later in the same sweep. Don't repeatedly admit an unsent row.
       if(deferred>0 || error==="deadline" || result.processed+result.skipped===0) empty.add(kind);
     } catch {
-      byClass[kind].error=attemptSignal.aborted||Date.now()>=attemptDeadline?"deadline":"unavailable";
-      empty.add(kind);
+      const error=attemptSignal.aborted||Date.now()>=attemptDeadline?"deadline":"unavailable";
+      if(kind==="coverage") {report.coverageError=error;report.coverageCounts={...blank(),error};}
+      else {byClass[kind].error=error;empty.add(kind);}
+    }
+  }
+  const eligible=(kind:RepairClass)=>!empty.has(kind) || (kind==="money" && coveragePending);
+  async function slot(kind:RepairClass) {
+    if(kind==="money" && coveragePending && (historyFirst || moneyAttempted)) {
+      coveragePending=false; // at most one bounded discovery per sweep, even if idle
+      const before=admissions;
+      await work("coverage");
+      if(admissions!==before || !canStart()) return;
+    }
+    if(!empty.has(kind)) {
+      if(kind==="money") moneyAttempted=true;
+      await work(kind);
     }
   }
   try {
@@ -101,11 +135,15 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
     await withFence(db,[lease],async tx=>{
       await tx.db.updateTable("job_leases").set({next_class:next}).where("id","=",lease.id).execute();
     });
-    for(let round=0;round<5 && canStart();round++) {
-      for(const kind of order) if(canStart() && !empty.has(kind)) await work(kind);
+    for(let round=0;round<5 && canStart() && admissions<maxAdmissions;round++) {
+      for(const kind of order) if(canStart() && admissions<maxAdmissions && eligible(kind)) await slot(kind);
     }
-    while(admissions<25 && canStart() && empty.size<5) {
-      for(const kind of order) if(admissions<25 && canStart() && !empty.has(kind)) await work(kind);
+    while(admissions<maxAdmissions && canStart() && (empty.size<5 || coveragePending)) {
+      for(const kind of order) if(admissions<maxAdmissions && canStart() && eligible(kind)) await slot(kind);
+    }
+    // If the sweep cannot reach history, do not report it as a successful check.
+    if(options.coverage) {
+      if(report.coverageError===undefined) report.coverageError="deadline";
     }
     let remaining=0, oldest:number|null=null;
     for(const kind of order) {
@@ -114,16 +152,35 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
       if (!Number.isSafeInteger(backlog.remaining) || backlog.remaining<0 ||
         (backlog.oldestAt!==null && !Number.isSafeInteger(backlog.oldestAt))) throw new RooqxError("VALIDATION_ERROR");
       remaining+=backlog.remaining;
+      if(!Number.isSafeInteger(remaining)) throw new RooqxError("VALIDATION_ERROR");
       if(backlog.oldestAt!==null) oldest=oldest===null?backlog.oldestAt:Math.min(oldest,backlog.oldestAt);
     }
-    if(!signal.aborted) {report.remaining=remaining;report.backlogAgeMs=oldest===null?0:Math.max(0,Date.now()-oldest);}
-  } catch {report.error="partial_failure";}
+    if(!signal.aborted) {
+      report.remaining=remaining;report.backlogAgeMs=oldest===null?(remaining===0?0:null):Math.max(0,Date.now()-oldest);
+      await withFence(db,[lease],async tx=>{
+        if(signal.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
+        const measuredAt=await tx.readClockTimestamp();
+        await (options.backlogStore??installedBacklogStore).write(tx,scope,{measuredAt,oldestDueAt:oldest===null?null:new Date(oldest),remaining});
+        if(signal.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
+      });
+      if(remaining>0 && admissions<maxAdmissions && !canStart()) report.error="deadline";
+    }
+  } catch {
+    report.error="partial_failure";
+    report.remaining=null;report.backlogAgeMs=null;
+    // Unknown is not empty. Do not overwrite a sample if the run lost ownership
+    // or was cancelled, and do not retry a failed storage operation.
+  }
   finally {
     clearInterval(timer);
     await heartbeatPending;
     for(const counts of Object.values(byClass)) {
       report.processed+=counts.processed;report.healed+=counts.healed;report.skipped+=counts.skipped;report.deferred+=counts.deferred;
       if(counts.error) report.error="partial_failure";
+    }
+    if(report.coverageCounts) {
+      report.processed+=report.coverageCounts.processed;report.healed+=report.coverageCounts.healed;
+      report.skipped+=report.coverageCounts.skipped;report.deferred+=report.coverageCounts.deferred;
     }
     if(signal.aborted) report.error="deadline";
     if(!await releaseLease(db,lease,{nextClass:next,error:report.error})) report.error="unavailable";
