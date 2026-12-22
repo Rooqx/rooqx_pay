@@ -1,4 +1,5 @@
 import { originalRoute, sameRoute, type PaymentRoute } from "../payments/route";
+import { readAdjustmentBaseline } from "../payments/adjustment-baseline";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { sql, type Selectable } from "kysely";
@@ -112,6 +113,8 @@ function hasDeferredCredits(refunds:readonly Refund[],assessed:ReadonlySet<strin
     c.kind==="refund_credit_pending" && c.case_ref.startsWith(`refund:${r.id}:`)));
 }
 async function blockedPayment(tx:RefundTx,s:RefundScope):Promise<boolean> {
+  const baseline=await readAdjustmentBaseline(tx,s);
+  if(baseline.principal>0n || baseline.uncertain || baseline.correctionPending) return true;
   const cases=await tx.db.selectFrom("adjustment_cases").select(["kind","case_ref","resolution"]).where("project_id","=",s.projectId)
     .where("environment","=",s.environment).where("customer_id","=",s.customerId).where("payment_id","=",s.paymentId).execute();
   if(cases.some(c=>c.resolution===null)) return true;
@@ -501,7 +504,11 @@ export async function observeRefund(tx:RefundTx,input:RefundScope,refundId:strin
     .where("id","=",refund.id).where("generation","=",e.generation).where("lease_owner","=",e.owner)
     .returningAll().executeTakeFirstOrThrow();
   const current=refunds.map(r=>r.id===refund.id?updated:r);
-  needsReview ||= !safeRefundHistory(payment,current);
+  const baseline=await readAdjustmentBaseline(tx,s);
+  const committedPrincipal=current.filter(r=>!["failed","reversed"].includes(r.status))
+    .reduce((n,r)=>n+decodePgInt8(r.amount_minor),baseline.principal);
+  needsReview ||= !safeRefundHistory(payment,current) || committedPrincipal>decodePgInt8(payment.amount_minor) ||
+    baseline.uncertain || baseline.correctionPending;
   let incident=needsReview?await ensureReview(tx,s,refund,now,eventId,cases):undefined;
   // An unrelated reservation's case cannot erase a safe confirmed refund's credit obligation.
   // Reverification also repairs a missing assessment on an already-succeeded cash projection.
@@ -588,6 +595,38 @@ export async function recordRefundReversal(tx:RefundTx,input:RefundScope,refundI
     .where("lease_until",">",sql<Date>`clock_timestamp()`).executeTakeFirst();
   if(!fenced) throw new RooqxError("IDEMPOTENCY_IN_PROGRESS");
   return correction?"applied":"review";
+}
+
+/** Verified terminal import owned by the original refund scope, never a dispatch command.
+ * Caller authenticates the import and owns the outer transaction. Definitive evidence may fence
+ * an older observation worker; invalid finality or identifiers leave the refund unchanged.
+ */
+export async function importRefundEvidence(tx:RefundTx,s:RefundScope,refundId:string,
+  evidence:Omit<RefundReversalEvidence,"owner"|"generation"|"outcome"> & {outcome:"succeeded"|"reversed"}):Promise<"applied"|"replayed"|"review"> {
+  const payment=await lockedPayment(tx,s),rows=await lockedRefunds(tx,s),refund=rows.find(r=>r.id===refundId);
+  if(!refund) invalid();
+  const e=evidenceFields({...evidence,owner:generateUuidV7(),generation:refund.generation});
+  if(!e.remoteId) invalid();
+  if(e.accountId!==payment.account_id || e.accountId!==refund.account_id || e.captureId!==payment.capture_id ||
+    e.reference!==refund.provider_ref || e.currency!==payment.currency || e.currency!==refund.currency ||
+    e.amountMinor!==decodePgInt8(refund.amount_minor) || refund.remote_id!==null && refund.remote_id!==e.remoteId) return "review";
+  if(evidence.outcome==="reversed" && (!["succeeded","reversed"].includes(refund.status) || refund.remote_id!==e.remoteId) ||
+    evidence.outcome==="succeeded" && ["failed","reversed"].includes(refund.status)) return "review";
+  await importRemoteLock(tx,s,refund.account_id,e.remoteId);
+  const owner=await tx.db.selectFrom("refunds").select("id").where("project_id","=",s.projectId)
+    .where("environment","=",s.environment).where("account_id","=",refund.account_id).where("remote_id","=",e.remoteId).executeTakeFirst();
+  if(owner && owner.id!==refund.id) return "review";
+  const now=await tx.readClockTimestamp();
+  const lease={owner:generateUuidV7(),generation:encodePgInt8(decodePgInt8(refund.generation)+1n)};
+  // Only an authoritative terminal fact can supersede a send/read lease. An old worker may
+  // append stale evidence, but cannot erase this result or acquire another first send.
+  await tx.db.updateTable("refunds").set({generation:lease.generation,lease_owner:lease.owner,
+    lease_until:new Date(now.getTime()+60000)}).where("id","=",refund.id).execute();
+  const supplied={...e,...lease,remoteId:e.remoteId};
+  const result=evidence.outcome==="reversed"?
+    await recordRefundReversal(tx,s,refund.id,{...supplied,outcome:"reversed"}):
+    await observeRefund(tx,s,refund.id,{...supplied,outcome:"succeeded"});
+  return result==="stale"?"review":result;
 }
 
 async function importRemoteLock(tx:RefundTx,s:RefundScope,accountId:string,remoteId:string) {

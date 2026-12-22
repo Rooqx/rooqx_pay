@@ -514,3 +514,6 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   }
   return result;
 }
+
+// Case effects retain the settlement boundary for purchase corrections.
+export { applyCaseAdjustment } from "./adjustments";

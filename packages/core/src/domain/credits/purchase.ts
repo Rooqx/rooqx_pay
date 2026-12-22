@@ -3,7 +3,8 @@ import { RooqxError } from "../../foundation/errors";
 import { decodePgInt8, decodePgNumericIntegral, encodePgInt8 } from "../../infra/database/codecs";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
 import { assessIncrement } from "./assessment";
-import { columns, decisionTime, decrease, invalid, lockCustomer, post, requireUnusedGroup, validateCommand,
+import { readAdjustmentBaseline } from "../payments/adjustment-baseline";
+import { columns, decisionTime, decrease, invalid, lockCustomer, post, requireUnusedGroup, validateCommand, validateScope,
   type CreditCommand, type CreditTransaction, type CreditScope } from "./ledger";
 
 async function lockPayment(tx: CreditTransaction, scope: CreditScope, paymentId: string) {
@@ -51,7 +52,8 @@ export async function postPurchasedGrant(tx: CreditTransaction, command: CreditC
 
 /**
  * Records an authorized eligibility change on the original purchased lot. The dispute owner
- * decides when to hold/release. No balance or financial posting changes.
+ * decides when to hold/release. No balance or financial posting changes. A historical
+ * inconsistent assessment throws OUTCOME_UNKNOWN before release so review cannot leak units.
  */
 export async function setPurchaseHold(tx: CreditTransaction, command: CreditCommand, paymentId: string, held: boolean): Promise<void> {
   validateCommand(command);
@@ -59,6 +61,7 @@ export async function setPurchaseHold(tx: CreditTransaction, command: CreditComm
   await lockCustomer(tx, command);
   const payment = await lockPayment(tx, command, paymentId);
   const lot = await lockOriginalLot(tx, command, paymentId);
+  if(!held && await purchaseAssessmentNeedsReview(tx,command,paymentId)) throw new RooqxError("OUTCOME_UNKNOWN");
   const factKey = `credit-hold:${command.groupId}`;
   const prior = await tx.db.selectFrom("payment_events").selectAll()
     .where("project_id", "=", command.projectId).where("environment", "=", command.environment)
@@ -82,6 +85,24 @@ export async function setPurchaseHold(tx: CreditTransaction, command: CreditComm
   }).execute();
 }
 
+/** Detects a historical assessment needing repair before a purchase hold can be released.
+ * Caller authorizes the payment and holds its customer/payment locks. No history is rewritten.
+ */
+export async function purchaseAssessmentNeedsReview(tx:CreditTransaction,scope:CreditScope,paymentId:string):Promise<boolean> {
+  validateScope(scope);assertUuidV7(paymentId);
+  // Purchased lots cannot gain units under the current policy. A real eligible spent
+  // shortfall exhausts its lot; surviving units expose the old held-as-spent defect.
+  // Compare expiry in PostgreSQL so sub-millisecond boundaries are not rounded by Date.
+  const unsafe=await tx.db.selectFrom("refund_assessments as a").innerJoin("credit_buckets as b",join=>join
+    .onRef("b.id","=","a.bucket_id").onRef("b.project_id","=","a.project_id").onRef("b.environment","=","a.environment")
+    .onRef("b.customer_id","=","a.customer_id").onRef("b.payment_id","=","a.payment_id"))
+    .select("a.id").where("a.project_id","=",scope.projectId).where("a.environment","=",scope.environment)
+    .where("a.customer_id","=",scope.customerId).where("a.payment_id","=",paymentId)
+    .where("b.remaining_units",">","0").where("a.spent",">","0")
+    .where(eb=>eb.or([eb("b.expires_at","is",null),eb("b.expires_at",">",eb.ref("a.created_at"))])).executeTakeFirst();
+  return unsafe!==undefined;
+}
+
 export type AssessmentResult = {readonly status: "paused"} | {
   readonly status: "assessed" | "replayed";
   readonly increment: bigint; readonly removed: bigint; readonly spent: bigint; readonly expired: bigint;
@@ -103,22 +124,27 @@ export async function assessConfirmedRefund(tx: CreditTransaction, command: Cred
     .where("customer_id", "=", command.customerId).orderBy("id").forUpdate().execute();
   const refund = refunds.find(r => r.id === refundId);
   if (!refund || (refund.status !== "succeeded" && refund.status !== "reversed") || refund.currency !== payment.currency || refund.account_id !== payment.account_id) invalid();
+  const baseline = await readAdjustmentBaseline(tx, {...command,paymentId});
   const lot = await lockOriginalLot(tx, command, paymentId);
   const prior = await tx.db.selectFrom("refund_assessments").selectAll().where("payment_id", "=", paymentId)
     .where("project_id", "=", command.projectId).where("environment", "=", command.environment)
     .where("customer_id", "=", command.customerId).where("bucket_id", "=", lot.id).execute();
+  if(await purchaseAssessmentNeedsReview(tx,command,paymentId)) return {status:"paused"};
   const replay = prior.find(a => a.refund_id === refundId);
   if (replay) return {status: "replayed", increment: decodePgInt8(replay.target_increment),
     removed: decodePgInt8(replay.removed), spent: decodePgInt8(replay.spent), expired: decodePgInt8(replay.expired)};
   // Reversed refunds cannot silently reduce the assessment baseline; a reviewed correction is required.
-  if (refunds.some(r => r.status === "reversed")) return {status: "paused"};
+  if (refunds.some(r => r.status === "reversed") || baseline.uncertain || baseline.correctionPending) return {status: "paused"};
   const confirmed = refunds.filter(r => r.status === "succeeded");
   if (confirmed.some(r => r.currency !== payment.currency || r.account_id !== payment.account_id)) invalid();
   const principal = decodePgInt8(payment.amount_minor);
   const total = confirmed.reduce((sum, r) => sum + decodePgInt8(r.amount_minor), 0n);
   if (total > principal) invalid();
-  const reversed = confirmed.filter(r => r.reverse_units).reduce((sum, r) => sum + decodePgInt8(r.amount_minor), 0n);
-  const assessed = prior.reduce((sum, a) => sum + decodePgInt8(a.target_increment), 0n);
+  if (total+baseline.principal>principal) return {status:"paused"};
+  const reversed = confirmed.filter(r => r.reverse_units).reduce((sum, r) => sum + decodePgInt8(r.amount_minor), baseline.principal);
+  const assessed = prior.reduce((sum, a) => sum + decodePgInt8(a.target_increment), baseline.assessed);
+  // A changed or incomplete baseline needs review, never a negative or duplicate clawback.
+  if (decodePgInt8(lot.original_units)*reversed/principal<assessed) return {status:"paused"};
   const increment = refund.reverse_units ? assessIncrement(decodePgInt8(lot.original_units), principal, reversed, assessed) : 0n;
   await requireUnusedGroup(tx, command);
   const instant = await decisionTime(tx);
@@ -126,10 +152,12 @@ export async function assessConfirmedRefund(tx: CreditTransaction, command: Cred
     .select(sql<boolean>`coalesce(expires_at <= ${instant}::timestamptz, false)`.as("expired"))
     .where("id", "=", lot.id).executeTakeFirstOrThrow();
   const remaining = decodePgInt8(lot.remaining_units);
-  const previouslyExpired = prior.reduce((sum, a) => sum + decodePgInt8(a.expired), 0n);
+  const previouslyExpired = prior.reduce((sum, a) => sum + decodePgInt8(a.expired), baseline.expired);
   const expiredCapacity = remaining > previouslyExpired ? remaining - previouslyExpired : 0n;
   const expired = expiry.expired ? (increment < expiredCapacity ? increment : expiredCapacity) : 0n;
-  const removed = !expiry.expired && lot.held_at === null ? (increment < remaining ? increment : remaining) : 0n;
+  // A hold prevents spending, not an authorized reversal of this purchase's unspent units.
+  // Keep held_at intact so surviving units never become temporarily spendable.
+  const removed = !expiry.expired ? (increment < remaining ? increment : remaining) : 0n;
   const spent = increment - expired - removed;
   if (removed > 0n) {
     await decrease(tx, command, lot, removed);
