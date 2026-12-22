@@ -1,3 +1,4 @@
+import { originalRoute, sameRoute, type PaymentRoute } from "../../domain/payments/route";
 import { RooqxError } from "../../foundation/errors";
 import { observationSchedule } from "./policy";
 import { claimRefund, scheduleRefundRead, type RefundScope } from "../../domain/refunds";
@@ -11,6 +12,7 @@ import { withFence, type RepairLease } from "./leases";
 
 /** Local identity and exact reserved amount, never amount or charge inferred from a notification. */
 export interface RefundReadTerms {
+  route:PaymentRoute|null;
   target:RefundScope;refundId:string;binding:MerchantBinding;reference:string;captureId:string;
   amount:CanonicalMoney;originalAmount:CanonicalMoney;remoteId:string|null;generation:string;owner?:string;firstAt:number;followUpMs?:number;
 }
@@ -29,7 +31,8 @@ async function load(tx:InboxTx, target:RefundScope, refundId:string):Promise<Ref
   const a=await tx.db.selectFrom("merchant_provider_accounts").select(["provider","merchant_ref"]).where("project_id","=",target.projectId)
     .where("environment","=",target.environment).where("id","=",r.account_id).where("verified_at","is not",null).executeTakeFirst();
   if(!p?.capture_id || !a || !isSupportedCurrency(r.currency) || p.currency!==r.currency) return;
-  return {target,refundId,binding:{projectId:target.projectId,environment:target.environment,accountId:r.account_id,
+  const route=await originalRoute(tx,p,{provider:a.provider,merchantRef:a.merchant_ref});
+  return {target,refundId,route,binding:{projectId:target.projectId,environment:target.environment,accountId:r.account_id,
     provider:a.provider,merchantRef:a.merchant_ref},reference:r.provider_ref,captureId:p.capture_id,
     amount:createCanonicalMoney(BigInt(r.amount_minor),r.currency),originalAmount:createCanonicalMoney(BigInt(p.amount_minor),r.currency),
     remoteId:r.remote_id,generation:r.generation,firstAt:(r.sent_at??r.created_at).getTime()};
@@ -41,6 +44,7 @@ async function load(tx:InboxTx, target:RefundScope, refundId:string):Promise<Ref
 export function createRefundCoordinator(db:InboxDatabase,resolve:ResolveRefundReader) {
   async function read(terms:RefundReadTerms,budget:{deadline:number;signal:AbortSignal},hint?:Parameters<ReadInbox>[0]["envelope"]["hints"][number]):Promise<Reconciliation> {
     if(budget.signal.aborted || Date.now()>=budget.deadline) return {kind:"retry"};
+    if(!terms.route) return {kind:"review"};
     // Flutterwave v3 cannot correlate an unknown refund by charge/amount or an unbound webhook ID.
     // Stripe metadata can prove the original request once a signed event names its resource.
     const remoteId=terms.remoteId??(terms.binding.provider==="stripe"?hint?.ids.refund:undefined);
@@ -56,23 +60,24 @@ export function createRefundCoordinator(db:InboxDatabase,resolve:ResolveRefundRe
       terms.followUpMs=adapter.followUpMs;
     }
     const scope={...adapter.scope};
-    if(scope.provider!==terms.binding.provider || scope.merchantRef!==terms.binding.merchantRef ||
+    if(!sameRoute(terms.route,{apiVersion:scope.apiVersion,region:adapter.region,method:adapter.method}) ||
+      scope.provider!==terms.binding.provider || scope.merchantRef!==terms.binding.merchantRef ||
       scope.environment!==terms.binding.environment || (hint && scope.apiVersion!==hint.apiVersion)) return {kind:"review"};
     if(budget.signal.aborted || Date.now()>=budget.deadline) return {kind:"retry"};
     const result=await adapter.getRefund({...scope,operation:"getRefund",operationId:terms.refundId,reference:terms.reference,amount:terms.amount,
-      region:adapter.region,method:adapter.method,originalChargeId:terms.captureId,...(remoteId?{resourceId:remoteId}:{})});
+      ...terms.route,originalChargeId:terms.captureId,...(remoteId?{resourceId:remoteId}:{})});
     if(result.observations.length!==1 || result.reviewRequired) return {kind:"review"};
     const proof=result.observations[0]!;
     const expected:ObservationExpectation={...scope,reference:terms.reference,resource:"refund",amount:terms.amount,
       ids:{charge:terms.captureId,...(remoteId?{refund:remoteId}:{})}};
     const verified=correlateObservation(proof,expected);
     if(proof.source!=="api_read" || verified.outcome==="mismatch" || verified.outcome==="unknown") return {kind:"review"};
-    if(verified.outcome!=="verified_success" && verified.outcome!=="rejected") return {kind:"retry"};
+    if(verified.outcome!=="verified_reversal" && verified.outcome!=="verified_success" && verified.outcome!=="rejected") return {kind:"retry"};
     if(!verified.ids.refund || !verified.amount) return {kind:"review"};
     return {kind:"refund",target:terms.target,refundId:terms.refundId,proof,expected,
       fact:{...claim.lease,factKey:"refund-read",accountId:terms.binding.accountId,captureId:terms.captureId,reference:terms.reference,
         amountMinor:terms.amount.amountMinor,currency:terms.amount.currency,remoteId:verified.ids.refund,
-        outcome:verified.outcome==="verified_success"?"succeeded":"failed",actorRef:"refund-repair"}};
+        outcome:verified.outcome==="verified_reversal"?"reversed":verified.outcome==="verified_success"?"succeeded":"failed",actorRef:"refund-repair"}};
   }
   async function schedule(tx:InboxTx,terms:RefundReadTerms,review:boolean,localOnly:boolean,retryAfterMs=0) {
     const now=(await tx.readClockTimestamp()).getTime();

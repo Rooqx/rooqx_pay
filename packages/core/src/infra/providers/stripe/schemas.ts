@@ -7,7 +7,9 @@ export const timestamp = integer.transform(s => Number(s) * 1000).pipe(z.number(
 export const metadata = z.object({ reference: z.string().optional(), operation_id: z.string().optional(), plan_revision: z.string().optional() });
 const base = { id: opaqueId, created: timestamp, livemode: z.boolean().optional(), metadata };
 const money = { currency: z.string().regex(/^[a-z]{3}$/), amount: integer };
-export const refund = z.object({ ...base, ...money, object: z.literal("refund"), status: z.string(), charge: opaqueId, payment_intent: opaqueId.nullable() });
+export const refund = z.object({ ...base, ...money, object: z.literal("refund"),
+  failure_balance_transaction: z.union([z.string(), z.object({object:z.literal("balance_transaction"),id:z.string()})])
+    .nullable().optional(), status: z.string(), charge: opaqueId, payment_intent: opaqueId.nullable() });
 export const charge = z.object({ ...base, ...money, object: z.literal("charge"), livemode: z.boolean(), amount_captured: integer,
   paid: z.boolean(), captured: z.boolean(), status: z.string(), payment_intent: opaqueId, customer: opaqueId.nullable().optional(),
   balance_transaction: z.union([opaqueId, z.object({ object: z.literal("balance_transaction"), id: opaqueId, fee: integer, currency: z.string().regex(/^[a-z]{3}$/) })]).nullable().optional() });

@@ -1,3 +1,4 @@
+import { rememberRoute, snapshotRoute } from "../payments/route";
 import { createHash } from "node:crypto";
 import { RooqxError } from "../../foundation/errors";
 import { assertPositivePrincipalMinor } from "../../foundation/money";
@@ -37,7 +38,7 @@ function reviewFactKey(target: CaptureTarget, reason: ReviewReason, binding: Mer
 /** Own every mutable input before the first lock wait; the verifier's DTO may be reused. */
 function snapshotObservation(input: VerifiedObservation): VerifiedObservation {
   const fact = {...input, binding: {...input.binding}};
-  return fact.kind === "capture" ? {...fact, capturedAt: snapshotDate(fact.capturedAt)} : fact;
+  return fact.kind === "capture" ? {...fact, ...(fact.route ? {route:snapshotRoute(fact.route)} : {}), capturedAt: snapshotDate(fact.capturedAt)} : fact;
 }
 
 async function replayFact(tx: CheckoutTx, attempt: Attempt, payments: Payment[], target: CaptureTarget,
@@ -308,7 +309,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   const captureConflict = !foreign && await captureIdentityConflict(tx, attempt, fact.factKey,
     fact.kind === "capture" ? fact.captureId : undefined);
   const now = await tx.readClockTimestamp();
-  const capture = fact.kind === "capture" ? {captureId: fact.captureId, capturedAt: fact.capturedAt.toISOString()} : null;
+  const capture = fact.kind === "capture" ? {captureId: fact.captureId, capturedAt: fact.capturedAt.toISOString(), ...(fact.route ? {route:fact.route} : {})} : null;
   // A fact identity is independent of webhook delivery, worker generation and correlation ID.
   const digest = createHash("sha256").update(JSON.stringify({observed, kind: fact.kind, capture})).digest("hex");
   // Only correctly attributed money can claim the ordinary fact and capture identity.
@@ -425,6 +426,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
       const bindings = newRemoteBindings(attempt, fact);
       if (Object.keys(bindings).length) await tx.db.updateTable("provider_transactions").set(bindings).where("id", "=", attempt.id).execute();
     } else {
+      if (fact.route) await rememberRoute(tx,payment,fact.binding,fact.route,now,"settlement");
       await tx.db.updateTable("payments").set({status: "succeeded", capture_id: fact.captureId, captured_at: fact.capturedAt})
         .where("id", "=", payment.id).execute();
       await tx.db.updateTable("provider_transactions").set({...newRemoteBindings(attempt, fact), state: "succeeded", lease_owner: null, lease_until: null,

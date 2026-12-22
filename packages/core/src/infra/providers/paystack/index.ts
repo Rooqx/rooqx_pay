@@ -116,7 +116,7 @@ const states = {
 } as const;
 
 function observation(request: ProviderScope & { reference: string }, resource: Observation["resource"], source: Observation["source"],
-  outcome: Observation["outcome"], ids: Observation["ids"] = {}, extra: Partial<Observation> = {}): Observation {
+  outcome: keyof typeof states, ids: Observation["ids"] = {}, extra: Partial<Observation> = {}): Observation {
   const time = Date.now();
   return { schemaVersion: 1, provider: request.provider, merchantRef: request.merchantRef, environment: request.environment,
     apiVersion: request.apiVersion, reference: request.reference, resource, source, observedAt: time, effectiveAt: time,

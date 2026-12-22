@@ -137,7 +137,8 @@ test.each(["stripe", "paystack", "flutterwave"] as const)("F16/T16 %s: tied reve
   const revisionId = await committed(db, tx => approveRevision(tx, order, { mode: "payment", amountMinor: 100n, currency: "USD", terms: { features: ["download"] } }));
   const sessionId = await committed(db, tx => openCheckout(tx, order, revisionId, new Date(Date.now() + 120_000)));
   const session = { ...order, sessionId };
-  const dispatch = await committed(db, tx => claimCheckout(tx, { ...session, binding, credentialVersion: 1 }));
+  const dispatch = await committed(db, tx => claimCheckout(tx, { ...session, binding, credentialVersion: 1,
+    route: {method:"card",region:provider==="stripe"?"US":"NG",apiVersion:envelope.apiVersion} }));
   if (dispatch.kind !== "dispatch") throw new Error("Expected dispatch");
   const target = { ...session, attemptId: dispatch.claim.attemptId };
   const captureId = id();

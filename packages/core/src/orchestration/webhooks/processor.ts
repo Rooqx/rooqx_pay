@@ -1,8 +1,10 @@
+import { originalRoute } from "../../domain/payments/route";
+import { historicalPaymentBinding } from "../../domain/customers";
 import { createHash } from "node:crypto";
 import { settleObservation, type ObservationTarget, type SettlementPolicy, type VerifiedObservation } from "../../domain/settlement";
 import { lockCheckout } from "../../domain/checkout/orders";
 import { lockAttemptPayments } from "../../domain/payments/records";
-import { observeRefund, type RefundScope, type RefundEvidence } from "../../domain/refunds";
+import { observeRefund, recordRefundReversal, type RefundScope, type RefundEvidence, type RefundReversalEvidence } from "../../domain/refunds";
 import { correlateObservation, type Observation, type ObservationExpectation } from "../../infra/providers/contract";
 import { envelopeSchema, type InboxEnvelope } from "./evidence";
 import { claimInbox, completeInbox, completeInboxTx, releaseUnsentInbox, type Completion, type InboxDatabase, type InboxRow, type InboxScope, type InboxTx } from "./inbox";
@@ -15,7 +17,7 @@ export type Reconciliation =
   | { kind: "payment"; proof: Observation; expected: ObservationExpectation; target: ObservationTarget;
       fact: VerifiedObservation; policy: SettlementPolicy }
   | { kind: "refund"; proof: Observation; expected: ObservationExpectation; target: RefundScope;
-      refundId: string; fact: RefundEvidence };
+      refundId: string; fact: RefundEvidence | RefundReversalEvidence };
 
 /** Only read operations belong here. Bind the original account and credential, match the local resource,
  * and honor deadline and signal in the transport. No network is allowed in coordinator transactions.
@@ -47,13 +49,11 @@ async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, acti
       })) return "review";
   const verified = correlateObservation(proof, expected);
   if (verified.outcome === "mismatch" || verified.outcome === "unknown") return "review";
+  if (action.kind === "refund") return applyRefundRead(tx, claim, action);
   if (verified.outcome !== "verified_success" && verified.outcome !== "rejected") return "retry";
   if (!verified.amount || verified.amount.amountMinor !== fact.amountMinor || verified.amount.currency !== fact.currency ||
       verified.reference !== fact.reference) return "review";
-  if (action.kind === "payment") {
-    return applyPaymentRead(tx, claim, action);
-  }
-  return applyRefundRead(tx,claim,action);
+  return applyPaymentRead(tx, claim, action);
 }
 
 /** Apply a correlated refund lookup, never an authorization to send. */
@@ -64,17 +64,35 @@ export async function applyRefundRead(tx:InboxTx,claim:Pick<InboxRow,"project_id
       expected.environment!==claim.environment || expected.resource!=="refund") return "review";
   const verified=correlateObservation(proof,expected);
   if(verified.outcome==="mismatch" || verified.outcome==="unknown") return "review";
-  if(verified.outcome!=="verified_success" && verified.outcome!=="rejected") return "retry";
+  const reversal = verified.outcome === "verified_reversal";
+  if(!reversal && verified.outcome!=="verified_success" && verified.outcome!=="rejected") return "retry";
   if(!verified.amount || verified.amount.amountMinor!==action.fact.amountMinor || verified.amount.currency!==action.fact.currency ||
       verified.reference!==action.fact.reference) return "review";
   const r = action.fact;
   if (r.accountId !== claim.account_id || !verified.ids.refund || verified.ids.refund !== r.remoteId ||
-      verified.ids.charge !== r.captureId || r.outcome !== (verified.outcome === "verified_success" ? "succeeded" : "failed")) return "review";
-  const reservation = await tx.db.selectFrom("refunds").select("id").where("project_id", "=", claim.project_id)
+      verified.ids.charge !== r.captureId || r.outcome !== (reversal ? "reversed" : verified.outcome === "verified_success" ? "succeeded" : "failed")) return "review";
+  const reservation = await tx.db.selectFrom("refunds").select(["id","status","remote_id"]).where("project_id", "=", claim.project_id)
     .where("environment", "=", claim.environment).where("account_id", "=", claim.account_id)
     .where("id", "=", action.refundId).where("customer_id", "=", action.target.customerId)
     .where("payment_id", "=", action.target.paymentId).where("provider_ref", "=", r.reference).executeTakeFirst();
   if (!reservation) return "review";
+  const binding=await historicalPaymentBinding(tx,target,target.paymentId);
+  if(binding.accountId!==claim.account_id || binding.provider!==verified.provider ||
+    binding.merchantRef!==verified.merchantRef) return "review";
+  const payment=await tx.db.selectFrom("payments").selectAll().where("id","=",target.paymentId)
+    .where("project_id","=",claim.project_id).where("environment","=",claim.environment)
+    .where("customer_id","=",target.customerId).where("account_id","=",claim.account_id).executeTakeFirst();
+  if(!payment || (await originalRoute(tx,payment,binding))?.apiVersion!==verified.apiVersion) return "review";
+  if (reversal) {
+    if (!verified.refundReturnId || reservation.remote_id !== verified.ids.refund ||
+        (reservation.status !== "succeeded" && reservation.status !== "reversed")) return "review";
+    const correction = await recordRefundReversal(tx, target, action.refundId, {
+      ...r, remoteId:verified.ids.refund, outcome:"reversed", actorRef:"refund-repair",
+      factKey:digest([action.refundId, verified.ids.refund, "refund-return", verified.refundReturnId])
+    });
+    return correction === "stale" ? "retry" : correction === "review" ? "review" : "processed";
+  }
+  if (r.outcome === "reversed") return "review";
   const result = await observeRefund(tx, action.target, action.refundId, { ...r,
     factKey: digest([action.refundId, verified.ids.refund, r.outcome]), actorRef: "webhook-inbox" });
   return result === "stale" ? "retry" : result === "review" ? "review" : "processed";

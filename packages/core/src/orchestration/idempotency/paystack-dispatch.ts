@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { sql } from "kysely";
+import { originalRoute, sameRoute } from "../../domain/payments/route";
 import type { RefundLease } from "../../domain/refunds";
 import { RooqxError } from "../../foundation/errors";
 import type { DatabaseClient } from "../../infra/database/client";
@@ -65,10 +66,14 @@ async function operationRow(tx:Tx,binding:MerchantBinding,r:ProviderRequest) {
     .where("project_id","=",binding.projectId).where("environment","=",binding.environment)
     .where("account_id","=",binding.accountId).where("id","=",r.operationId!).where("provider_ref","=",r.reference)
     .forUpdate().executeTakeFirst();
-  const payment=refund && await tx.db.selectFrom("payments").select("capture_id").where("project_id","=",binding.projectId)
+  const payment=refund && await tx.db.selectFrom("payments").selectAll().where("project_id","=",binding.projectId)
     .where("environment","=",binding.environment).where("account_id","=",binding.accountId).where("id","=",refund.payment_id).executeTakeFirst();
   if(!refund || !payment || payment.capture_id!==r.originalChargeId || refund.amount_minor!==r.amount.amountMinor.toString() ||
       refund.currency!==r.amount.currency) return;
+  // Approval and consumption must independently reject a re-planned route even when
+  // the same wire digest or an earlier generation is presented by a different worker.
+  const route=await originalRoute(tx,payment,binding);
+  if(!route || !sameRoute(route,r)) return;
   return {...refund,sending:refund.status==="sending",credentialVersion:null};
 }
 
