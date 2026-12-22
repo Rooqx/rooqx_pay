@@ -14,13 +14,13 @@ let project: string;
 beforeAll(async () => {
   h = await startPostgres();
   await provision(h);
-  await install(h);
+  await install(h,"rooqx_pay",true);
   project = (await h.client.query<{id: string}>("SELECT id FROM rooqx_pay.projects")).rows[0]!.id;
 });
 afterAll(async () => { await h?.stop(); });
 
 test.each(["rooqx_pay", "tenant_pay"])("T09: complete catalog, ownership, history identity and stable default seed in %s", async schema => {
-  await install(h, schema);
+  await install(h, schema,true);
   const source = readFileSync(new URL("../../src/infra/database/migrations/001_init.sql", import.meta.url), "utf8");
   const tables = [...source.matchAll(/CREATE TABLE \{\{schema\}\}\.(\w+)/g)].map(m => m[1]!).sort();
   const actual = await h.client.query<{relname: string; owner: string}>(`SELECT c.relname, r.rolname AS owner FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_roles r ON r.oid=c.relowner WHERE n.nspname=$1 AND c.relkind='r' ORDER BY c.relname`, [schema]);
@@ -37,7 +37,7 @@ test.each(["rooqx_pay", "tenant_pay"])("T09: complete catalog, ownership, histor
   expect(before.rows[0]!.slug).toBe("default");
   expect(isUuidV7(before.rows[0]!.id)).toBe(true);
   expect(before.rows[0]!.checksum).toBe(createInitialMigration(roles).checksum);
-  await install(h, schema);
+  await install(h, schema,true);
   expect((await inspect()).rows).toEqual(before.rows);
 });
 
