@@ -4,7 +4,7 @@ import type { DatabaseClient } from "../../infra/database/client";
 import type { DatabaseSchema } from "../../infra/database/schema";
 import { runTransaction } from "../../infra/database/transaction";
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
-import { invalid, lockCustomer, type CheckoutTx } from "../checkout/orders";
+import { invalid, lockCustomer, snapshotDate, type CheckoutTx } from "../checkout/orders";
 import type { CustomerRef, CustomerScope } from "../customers";
 import {
   finishPendingCancellation,
@@ -14,6 +14,7 @@ import {
 } from "./cancellations";
 import { expireSubscriptionAtBoundary, recordSubscriptionLifecycleState, type LifecycleStateObservation } from "./lifecycle";
 import { applyRenewalEvidence, type RenewalEvidence } from "./renewals";
+import { recoverTrialFirstCollection } from "./trial-collection";
 import { type BillingTarget } from "./billing";
 import type { SettlementPolicy } from "../settlement";
 
@@ -143,28 +144,69 @@ export interface SubscriptionRecoveryServices {
   cancellation?: Pick<CancellationServices, "verify">;
 }
 
+/**
+ * Route first-collection capture replay and competing captures to the original trial authority.
+ * Once a trial converts, its immutable conversion period, not mutable lifecycle state,
+ * identifies first-collection work. Later renewal periods use normal renewal settlement.
+ */
+export async function applyRecoveredBillingEvidence(tx: CheckoutTx, target: BillingTarget, evidence: RenewalEvidence, policy: SettlementPolicy) {
+  if (evidence.kind === "capture") {
+    await lockCustomer(tx, target);
+    const conversion = await tx.db.selectFrom("subscription_events").select("facts")
+      .where("project_id", "=", target.projectId).where("environment", "=", target.environment)
+      .where("subscription_id", "=", target.subscriptionId).where("customer_id", "=", target.customerId)
+      .where("fact_key", "=", "trial:converted:" + target.subscriptionId).executeTakeFirst();
+    const facts = conversion?.facts;
+    if (facts && typeof facts === "object" && !Array.isArray(facts) &&
+        facts.periodStart === snapshotDate(evidence.billing.periodStart).toISOString()) {
+      return recoverTrialFirstCollection(tx, target, evidence, policy);
+    }
+  }
+  return applyRenewalEvidence(tx, target, evidence, policy);
+}
+
+/** A scheduler can supply its existing job fence; callbacks are database-only. */
+type RecoveryCommit = <T>(work: (tx: CheckoutTx) => Promise<T>) => Promise<T>;
+
+async function recoveryCommit<T>(db: DatabaseClient<DatabaseSchema>, fence: RecoveryCommit | undefined, work: (tx: CheckoutTx) => Promise<T>): Promise<T> {
+  if (fence) return fence(work);
+  const result = await runTransaction(db, work);
+  if (result.status !== "committed") throw result.error;
+  return result.value;
+}
+
 /** Recovers a pending `subscription.cancel` command by read-only verification on the original account. */
 export async function recoverPendingCancellation(
   db: DatabaseClient<DatabaseSchema>,
   owner: CustomerRef,
   subscriptionId: string,
   services: Pick<CancellationServices, "verify">,
-  options: { respectCooldown?: boolean } = {},
+  options: { respectCooldown?: boolean; commit?: RecoveryCommit; signal?: AbortSignal; deadline?: number } = {},
 ): Promise<CancellationStatus | "none"> {
-  const admitted = await runTransaction(db, (tx) => reservePendingCancellationRecovery(tx, owner, subscriptionId, options));
-  if (admitted.status !== "committed") throw admitted.error;
-  const reservation = admitted.value;
+  const reservation = await recoveryCommit(db, options.commit, (tx) => reservePendingCancellationRecovery(tx, owner, subscriptionId, options));
   if (!reservation) return "none";
 
   let outcome = null;
   try {
-    outcome = await services.verify({ ...reservation.target });
+    if (!options.signal?.aborted && Date.now() < (options.deadline ?? Infinity)) outcome = await services.verify({ ...reservation.target });
   } catch {
     outcome = null;
   }
-  const finished = await runTransaction(db, (tx) => finishPendingCancellation(tx, owner, reservation, outcome));
-  if (finished.status !== "committed") throw finished.error;
-  return finished.value;
+  return recoveryCommit(db, options.commit, async tx => {
+    const command = await tx.db.selectFrom("idempotency_keys")
+      .select(["state", "generation", "lease_owner", "lease_until"])
+      .where("project_id", "=", owner.projectId).where("environment", "=", owner.environment)
+      .where("owner_scope", "=", owner.customerId).where("id", "=", reservation.commandId)
+      .forUpdate().executeTakeFirst();
+    if (!command || command.state !== "pending" || command.generation !== reservation.generation ||
+        command.lease_owner !== reservation.owner || !command.lease_until ||
+        command.lease_until <= await tx.readClockTimestamp()) return "pending";
+    const result = await finishPendingCancellation(tx, owner, reservation, outcome);
+    // Canonical customer locking may outlast the command lease. Roll back any
+    // completion (including audit and access events) rather than commit as an expired owner.
+    if (await tx.readClockTimestamp() >= command.lease_until) throw new RooqxError("OUTCOME_UNKNOWN");
+    return result;
+  });
 }
 
 /**
@@ -178,28 +220,32 @@ export async function recoverSubscription(
   owner: CustomerRef,
   subscriptionId: string,
   services: SubscriptionRecoveryServices,
-  options: { leaseTtlMs?: number; deadline?: number; signal?: AbortSignal; correlationId?: string; destination?: string; respectCooldown?: boolean } = {},
+  options: { leaseTtlMs?: number; deadline?: number; signal?: AbortSignal; correlationId?: string; destination?: string; respectCooldown?: boolean; commit?: RecoveryCommit; stopAfterCancellation?: boolean } = {},
 ): Promise<"healed" | "pending" | "busy" | "stale"> {
   const respectCooldown = options.respectCooldown ?? true;
   let didLocalProgress = false;
+  let cancellationRead = false;
   if (services.cancellation) {
-    const cancelOutcome = await recoverPendingCancellation(db, owner, subscriptionId, services.cancellation, { respectCooldown });
+    const cancelOutcome = await recoverPendingCancellation(db, owner, subscriptionId, services.cancellation, { ...options, respectCooldown });
     if (cancelOutcome === "completed" || cancelOutcome === "review") didLocalProgress = true;
+    // Shared sweep spends one provider admission per slot, even when cancellation is unresolved.
+    cancellationRead = options.stopAfterCancellation === true && cancelOutcome !== "none";
   }
 
   // Run deterministic local boundary maintenance first so cooldown never delays expiry/promotion.
-  const localCheck = await runTransaction(db, (tx) =>
+  const localCheck = await recoveryCommit(db, options.commit, (tx) =>
     expireSubscriptionAtBoundary(tx, owner, subscriptionId, options.correlationId ?? generateUuidV7(), options.destination),
   );
-  if (localCheck.status !== "committed") throw localCheck.error;
-  if (localCheck.value.outcome === "canceled" || localCheck.value.outcome === "expired") {
+  if (localCheck.outcome === "canceled" || localCheck.outcome === "expired") {
     return "healed";
   }
-  if (localCheck.value.outcome === "promoted" || localCheck.value.outcome === "grace_expired" || localCheck.value.outcome === "missing_dates") {
+  if (localCheck.outcome === "promoted" || localCheck.outcome === "grace_expired" || localCheck.outcome === "missing_dates") {
     didLocalProgress = true;
   }
 
-  const claimed = await runTransaction(db, async (tx) => {
+  if (cancellationRead) return didLocalProgress ? "healed" : "pending";
+
+  const claimed = await recoveryCommit(db, options.commit, async (tx) => {
     const lease = await claimSubscriptionRecovery(tx, owner, subscriptionId, options.leaseTtlMs ?? 90_000, { respectCooldown });
     if (!lease) return null;
     const sub = await tx.db
@@ -209,12 +255,12 @@ export async function recoverSubscription(
       .executeTakeFirstOrThrow();
     return { lease, accountId: sub.account_id, remoteSubscriptionId: sub.remote_id, firstAt: (sub.paid_through ?? sub.trial_end ?? sub.created_at).getTime() };
   });
-  if (claimed.status !== "committed") throw claimed.error;
-  if (!claimed.value) return didLocalProgress ? "healed" : "busy";
+  if (!claimed) return didLocalProgress ? "healed" : "busy";
 
-  const { lease, accountId, remoteSubscriptionId, firstAt } = claimed.value;
+  const { lease, accountId, remoteSubscriptionId, firstAt } = claimed;
   let lookup: SubscriptionLookupOutcome;
   try {
+    if (options.signal?.aborted || Date.now() >= (options.deadline ?? Infinity)) throw new RooqxError("OUTCOME_UNKNOWN");
     lookup = await services.lookup(
       { ...owner, subscriptionId, accountId, remoteSubscriptionId },
       { deadline: options.deadline ?? Date.now() + 10_000, ...(options.signal ? { signal: options.signal } : {}) },
@@ -223,22 +269,23 @@ export async function recoverSubscription(
     lookup = { kind: "unavailable" };
   }
 
-  let applied: Awaited<ReturnType<typeof runTransaction<DatabaseSchema, "healed" | "pending">>>;
+  let applied: "healed" | "pending";
   try {
-    applied = await runTransaction(db, async (tx) => {
+    applied = await recoveryCommit(db, options.commit, async (tx) => {
+      if (options.signal?.aborted || Date.now() >= (options.deadline ?? Infinity)) throw new RooqxError("OUTCOME_UNKNOWN");
       await lockCustomer(tx, owner);
       // Read the lease without FOR UPDATE before running renewal settlement so we never
       // take a subscription row lock ahead of order/payment/attempt locks (RFC-001 F08).
       const preCheck = await tx.db
         .selectFrom("subscriptions")
-        .select(["generation", "lease_owner", "lease_until"])
+        .select(["generation", "lease_owner", "lease_until", "account_id", "remote_id"])
         .where("project_id", "=", owner.projectId)
         .where("environment", "=", owner.environment)
         .where("customer_id", "=", owner.customerId)
         .where("id", "=", subscriptionId)
         .executeTakeFirst();
       const preNow = await tx.readClockTimestamp();
-      if (!preCheck || preCheck.generation !== lease.generation || preCheck.lease_owner !== lease.owner || !preCheck.lease_until || preCheck.lease_until <= preNow) {
+      if (!preCheck || preCheck.account_id !== accountId || preCheck.remote_id !== remoteSubscriptionId || preCheck.generation !== lease.generation || preCheck.lease_owner !== lease.owner || !preCheck.lease_until || preCheck.lease_until <= preNow) {
         throw new RooqxError("OUTCOME_UNKNOWN");
       }
 
@@ -264,7 +311,7 @@ export async function recoverSubscription(
         ) {
           invalid();
         }
-        const res = await applyRenewalEvidence(tx, lookup.target, lookup.evidence, lookup.policy);
+        const res = await applyRecoveredBillingEvidence(tx, lookup.target, lookup.evidence, lookup.policy);
         const advanced =
           (res.kind === "capture" && res.settlement.disposition === "fulfilled") ||
           (res.kind === "failure" && !res.stale);
@@ -335,25 +382,24 @@ export async function recoverSubscription(
     if (err instanceof RooqxError && err.code === "OUTCOME_UNKNOWN") return "stale";
     throw err;
   }
-  if (applied.status !== "committed") throw applied.error;
-  return applied.value;
+  return applied;
 }
 
-/**
- * Runs one bounded sweep of eligible local boundaries, provider lookups (respecting cooldown),
- * and pending cancellations in deterministic `(eligible_due_at, id)` order within the deadline budget.
- */
-export async function recoverDueSubscriptions(
-  db: DatabaseClient<DatabaseSchema>,
-  scope: CustomerScope,
-  services: SubscriptionRecoveryServices,
-  options: { limit: number; deadline: number; signal?: AbortSignal; leaseTtlMs?: number },
-): Promise<{ processed: number; healed: number; skipped: number; deferred: number; error: "partial_failure" | "deadline" | null }> {
-  if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 25) invalid();
-  const discovery = await runTransaction(db, async (tx) => {
-    const rows = (
-      await sql<{ id: string; customer_id: string }>`
-        WITH candidates AS (
+// Count pending due commands even during peer ownership; only ready commands enter selection.
+function subscriptionCandidates(scope: CustomerScope) {
+  return sql`
+        WITH due_cancellations AS MATERIALIZED (
+          SELECT k.owner_scope, k.resource_id,
+            min(coalesce(k.next_reconcile_at,k.created_at)) AS due_at,
+            min(coalesce(k.next_reconcile_at,k.created_at)) FILTER (
+              WHERE k.lease_until IS NULL OR k.lease_until <= statement_timestamp()
+            ) AS ready_at
+          FROM idempotency_keys k
+          WHERE k.project_id=${scope.projectId} AND k.environment=${scope.environment}
+            AND k.operation_kind='subscription.cancel' AND k.state='pending'
+            AND coalesce(k.next_reconcile_at,k.created_at)<=statement_timestamp()
+          GROUP BY k.owner_scope, k.resource_id
+        ), candidates AS (
           SELECT
             s.id,
             s.customer_id,
@@ -394,28 +440,61 @@ export async function recoverDueSubscriptions(
               )
               ELSE NULL
             END AS local_due_at,
-            (
-              SELECT min(coalesce(k.next_reconcile_at, k.created_at))
-              FROM idempotency_keys k
-              WHERE k.project_id = s.project_id
-                AND k.environment = s.environment
-                AND k.owner_scope = s.customer_id::text
-                AND k.operation_kind = 'subscription.cancel'
-                AND k.resource_id = s.id
-                AND k.state = 'pending'
-                AND (k.lease_until IS NULL OR k.lease_until <= statement_timestamp())
-                AND coalesce(k.next_reconcile_at, k.created_at) <= statement_timestamp()
-            ) AS cancel_due_at,
+            cancellation.due_at AS cancel_due_at,
+            cancellation.ready_at AS cancel_ready_at,
             (s.lease_until IS NULL OR s.lease_until <= statement_timestamp()) AS lease_free
           FROM subscriptions s
+          LEFT JOIN due_cancellations cancellation
+            ON cancellation.resource_id=s.id AND cancellation.owner_scope=s.customer_id::text
           WHERE s.project_id = ${scope.projectId}
             AND s.environment = ${scope.environment}
             AND s.state IN ('incomplete', 'trialing', 'active', 'past_due', 'paused')
+          UNION ALL
+          -- Local access may end before the remote command is confirmed. Discover terminal
+          -- subscriptions from due commands only; never restart their ordinary polling.
+          SELECT s.id, s.customer_id, s.next_reconcile_at IS NULL,
+            NULL::timestamptz, NULL::timestamptz, cancellation.due_at, cancellation.ready_at,
+            false
+          FROM due_cancellations cancellation
+          JOIN subscriptions s ON s.id=cancellation.resource_id
+            AND s.customer_id::text=cancellation.owner_scope
+          WHERE s.project_id = ${scope.projectId}
+            AND s.environment = ${scope.environment}
+            AND s.state IN ('canceled', 'expired')
         ), eligible AS MATERIALIZED (
-          SELECT *, (local_due_at IS NOT NULL OR cancel_due_at IS NOT NULL) AS urgent
+          SELECT *, (local_due_at IS NOT NULL OR cancel_ready_at IS NOT NULL) AS urgent
           FROM candidates WHERE (lease_free AND provider_due_at <= statement_timestamp())
-            OR local_due_at IS NOT NULL OR cancel_due_at IS NOT NULL
-        ), turn AS (
+            OR local_due_at IS NOT NULL OR cancel_ready_at IS NOT NULL
+        )`;
+}
+
+/** Count due subscriptions, including provider work currently leased by another worker. */
+export async function subscriptionBacklog(tx: CheckoutTx, scope: CustomerScope) {
+  const row = (await sql<{remaining: string; oldest: Date | null}>`
+    ${subscriptionCandidates(scope)}
+    SELECT count(*)::text AS remaining,
+      min(least(provider_due_at, local_due_at, cancel_due_at)) AS oldest
+    FROM candidates WHERE provider_due_at <= statement_timestamp()
+      OR local_due_at IS NOT NULL OR cancel_due_at IS NOT NULL
+  `.execute(tx.db)).rows[0]!;
+  return {remaining: Number(row.remaining), oldestAt: row.oldest?.getTime() ?? null};
+}
+
+/**
+ * Runs one bounded sweep of eligible local boundaries, provider lookups (respecting cooldown),
+ * and pending cancellations in deterministic `(eligible_due_at, id)` order within the deadline budget.
+ */
+export async function recoverDueSubscriptions(
+  db: DatabaseClient<DatabaseSchema>,
+  scope: CustomerScope,
+  services: SubscriptionRecoveryServices,
+  options: { limit: number; deadline: number; signal?: AbortSignal; leaseTtlMs?: number; commit?: RecoveryCommit; destination?: string; stopAfterCancellation?: boolean },
+): Promise<{ processed: number; healed: number; skipped: number; deferred: number; error: "partial_failure" | "deadline" | null }> {
+  if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 25) invalid();
+  const discovery = await recoveryCommit(db, options.commit, async (tx) => {
+    const rows = (
+      await sql<{ id: string; customer_id: string }>`
+        ${subscriptionCandidates(scope)}, turn AS (
           INSERT INTO job_leases(id,project_id,environment,job_key,generation)
           SELECT ${generateUuidV7()}::uuid,${scope.projectId}::uuid,${scope.environment},'repair:due:subscription-recovery',1
           WHERE EXISTS(SELECT 1 FROM eligible WHERE NOT urgent)
@@ -430,14 +509,13 @@ export async function recoverDueSubscriptions(
           WHEN missing_date = (SELECT missing FROM turn) THEN 1 ELSE 2 END, least(
           CASE WHEN lease_free AND provider_due_at <= statement_timestamp() THEN provider_due_at ELSE 'infinity'::timestamptz END,
           coalesce(local_due_at, 'infinity'::timestamptz),
-          coalesce(cancel_due_at, 'infinity'::timestamptz)
+          coalesce(cancel_ready_at, 'infinity'::timestamptz)
         ), id
         LIMIT ${options.limit}
       `.execute(tx.db)
     ).rows;
     return rows;
   });
-  if (discovery.status !== "committed") throw discovery.error;
 
   let processed = 0;
   let healed = 0;
@@ -445,7 +523,7 @@ export async function recoverDueSubscriptions(
   let deferred = 0;
   let error: "partial_failure" | "deadline" | null = null;
 
-  for (const row of discovery.value) {
+  for (const row of discovery) {
     if (options.signal?.aborted || Date.now() >= options.deadline) {
       deferred++;
       error = "deadline";
@@ -458,6 +536,7 @@ export async function recoverDueSubscriptions(
         row.id,
         services,
         {
+          ...options,
           deadline: options.deadline,
           respectCooldown: true,
           ...(options.signal ? { signal: options.signal } : {}),

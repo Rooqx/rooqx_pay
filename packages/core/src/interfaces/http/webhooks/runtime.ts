@@ -1,3 +1,4 @@
+import { createSubscriptionProcessor, type QualifiedSubscriptionReader } from "../../../orchestration/reconciliation/subscriptions";
 import { installedPrivacy, type InstalledPrivacyDependencies } from "../../../orchestration/privacy/installed";
 import { coverAccount, type CaseHistoryReader } from "../../../orchestration/reconciliation/coverage";
 import { createQualifiedCaseHistory, type QualifiedCaseHistoryReader } from "../../../orchestration/reconciliation/case-history";
@@ -30,8 +31,7 @@ async function backlog(tx:InboxTx, scope:RepairScope, table:"webhook_events"|"ho
   return {remaining:Number(row.remaining),oldestAt:row.oldest?.getTime()??null};
 }
 
-/** Internal, scope-bound composition for the host. External authentication, scheduling and
- * non-Slice-2 work classes remain the caller's responsibility; this is not a public SDK route.
+/** Internal, scope-bound composition for the host. External authentication, scheduling and qualified transport remain the caller's responsibility; this is not a public SDK route.
  */
 export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   policy:SettlementPolicy;resolvePayment:ResolvePaymentReader;resolveRefund?:ResolveRefundReader;destinations:ReadonlyMap<string,HookHandler>;
@@ -41,9 +41,9 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   /** Legacy trusted transaction fixture seam; real provider sources use qualifiedCaseHistory. */
   caseHistory?:CaseHistoryReader;backlogStore?:BacklogStore;
   /** Later owners supply actual refund/case, subscription and cleanup processors, not fake empty queues. */
-  otherMoney:RepairProcessor;subscriptions:RepairProcessor;cleanup?:RepairProcessor;privacy?:InstalledPrivacyDependencies;
+  otherMoney?:RepairProcessor;subscriptions?:RepairProcessor;subscriptionReader?:QualifiedSubscriptionReader;cleanup?:RepairProcessor;privacy?:InstalledPrivacyDependencies;
   /** Read-only refund/lifecycle path must acquire observation-only domain authority. */
-  readNonPayment:ReadInbox;
+  readNonPayment?:ReadInbox;
 }) {
   const scope={projectId:input.projectId,environment:input.environment};
   const privacy=options.privacy?installedPrivacy(db,scope,options.privacy):undefined;
@@ -51,6 +51,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   if(!cleanup) throw new RooqxError("VALIDATION_ERROR");
   const ready=()=>privacy?privacy.ready():Promise.resolve(true);
   const history=options.qualifiedCaseHistory?createQualifiedCaseHistory(db,options.policy,options.qualifiedCaseHistory):options.caseHistory;
+  const subscriptionProcessor=createSubscriptionProcessor(db,scope,options.policy,options.subscriptionReader);
   const shutdown=new AbortController();
   const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment);
   const refund=options.resolveRefund?createRefundCoordinator(db,options.resolveRefund):undefined;
@@ -90,7 +91,10 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
             read:payment.readInbox,coordinate:async (input,finish)=>{
               if(input.envelope.hints[0]?.resource==="payment") return payment.coordinate(c.job)(input,finish);
               if(input.envelope.hints[0]?.resource==="refund" && refund) return refund.coordinate(c.job)(input,finish);
-              const result=await options.readNonPayment(input);
+              if(input.envelope.hints[0]?.resource==="subscription" && options.subscriptionReader){
+                return subscriptionProcessor.observeHint(c,input,finish);
+              }
+              const result=options.readNonPayment ? await options.readNonPayment(input) : {kind:"review" as const};
               if(input.signal.aborted || Date.now()>=input.deadline) throw new RooqxError("OUTCOME_UNKNOWN");
               return withFence(db,[c.job],tx=>finish(tx,result));
             }});
@@ -135,7 +139,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
             }
             if(result==="stale" || result==="later") return {processed:0,healed:0,skipped:1,error:result==="later"?"unavailable":null};
           }
-          if(item.kind!=="payment") return options.otherMoney.work(c);
+          if(item.kind!=="payment") return options.otherMoney?.work(c) ?? {processed:0,healed:0,skipped:1,error:"unavailable"};
           const target=await committed(db,async tx=>{
             const a=await tx.db.selectFrom("provider_transactions").select(["id","customer_id","order_id","session_id"])
               .where("project_id","=",scope.projectId).where("environment","=",scope.environment).where("id","=",item.id).executeTakeFirst();
@@ -157,7 +161,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
         },
         backlog:()=>committed(db,tx=>backlog(tx,scope,"hook_deliveries"))
       },
-      subscriptions:options.subscriptions,cleanup
+      subscriptions:options.subscriptions??subscriptionProcessor,cleanup
     },{...budget,coverage:c=>coverAccount(db,c,options.policy.assignee,history),
       ...(options.backlogStore?{backlogStore:options.backlogStore}:{}),signal:AbortSignal.any([shutdown.signal,...(budget.signal?[budget.signal]:[])])});
     },
