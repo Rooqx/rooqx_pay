@@ -1,3 +1,4 @@
+import { missingDateTurn } from "../../infra/database/queue-turn";
 import { sql, type Selectable } from "kysely";
 import { RooqxError } from "../../foundation/errors";
 import { decodePgInt8, encodePgInt8 } from "../../infra/database/codecs";
@@ -70,13 +71,16 @@ export type InboxClaim = InboxRow & { previous: Pick<InboxRow, "state" | "attemp
 /** Admit one due row under a short, DB-clock lease; no network work runs under the lock. */
 export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<InboxClaim | undefined> {
   return committed(db, async tx => {
+    const missing = await missingDateTurn(tx, scope, "repair:due:inbox:" + (scope.accountId ?? "all"));
     const candidate = await tx.db.selectFrom("webhook_events").selectAll()
       .where("project_id", "=", scope.projectId).where("environment", "=", scope.environment)
       .$if(scope.accountId !== undefined, q => q.where("account_id", "=", scope.accountId!))
       .where(eb => eb.or([
         eb.and([eb("state", "in", ["pending", "failed"]), eb.or([eb("next_reconcile_at", "is", null), eb("next_reconcile_at", "<=", sql<Date>`clock_timestamp()`)])]),
         eb.and([eb("state", "=", "claimed"), eb.or([eb("lease_until", "is", null), eb("lease_until", "<=", sql<Date>`clock_timestamp()`)])])
-      ])).orderBy("next_reconcile_at", "asc").orderBy("id").limit(1).forUpdate().skipLocked().executeTakeFirst();
+      ]))// Alternate missing and dated work; expired claims use their lease deadline.
+      .orderBy(sql`( (CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END) IS NULL ) <> ${missing}`)
+      .orderBy(sql`coalesce(CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END,created_at)`).orderBy("id").limit(1).forUpdate().skipLocked().executeTakeFirst();
     if (!candidate) return;
     const now = await tx.readClockTimestamp();
     const claimed = await tx.db.updateTable("webhook_events").set({ state: "claimed", generation: encodePgInt8(decodePgInt8(candidate.generation) + 1n),

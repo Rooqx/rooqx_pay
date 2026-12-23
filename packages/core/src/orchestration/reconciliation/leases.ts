@@ -40,8 +40,10 @@ async function committed<T>(db: RepairDb, work: (tx: RepairTx) => Promise<T>): P
 
 /** Acquire a scoped generation using database time; gap and TTL are milliseconds.
  * A released resource still observes its last admission gap. Default job TTL is 90 seconds.
+ * For the sweep only, rotateOnAcquire advances the persisted class before returning
+ * the previous first class, even if the caller crashes immediately after admission.
  */
-export async function acquireLease(db: RepairDb, input: RepairScope, key: string, ttlMs = 90000, gapMs = 0): Promise<RepairLease | null> {
+export async function acquireLease(db: RepairDb, input: RepairScope, key: string, ttlMs = 90000, gapMs = 0, rotateOnAcquire = false): Promise<RepairLease | null> {
   const scope = {...input};
   assertUuidV7(scope.projectId);
   if (!["test","live"].includes(scope.environment) || !key || key.length > 128) throw new RooqxError("VALIDATION_ERROR");
@@ -51,15 +53,16 @@ export async function acquireLease(db: RepairDb, input: RepairScope, key: string
   return committed(db, async tx => {
     // PostgreSQL serializes competing inserts and rechecks the predicate after waiting.
     const row = (await sql<{id:string; generation:string; next_class:number}>`
-      INSERT INTO job_leases (id, project_id, environment, job_key, generation, lease_owner, lease_until, started_at)
+      INSERT INTO job_leases (id, project_id, environment, job_key, generation, lease_owner, lease_until, started_at, next_class)
       VALUES (${generateUuidV7()}, ${scope.projectId}, ${scope.environment}, ${key}, 1, ${owner},
-        clock_timestamp() + ${ttlMs} * interval '1 millisecond', clock_timestamp())
+        clock_timestamp() + ${ttlMs} * interval '1 millisecond', clock_timestamp(), ${rotateOnAcquire?1:0})
       ON CONFLICT (project_id, environment, job_key) DO UPDATE SET
         generation = job_leases.generation + 1, lease_owner = EXCLUDED.lease_owner,
-        lease_until = clock_timestamp() + ${ttlMs} * interval '1 millisecond', started_at = clock_timestamp()
+        lease_until = clock_timestamp() + ${ttlMs} * interval '1 millisecond', started_at = clock_timestamp(),
+        next_class = CASE WHEN ${rotateOnAcquire} THEN (job_leases.next_class+1)%5 ELSE job_leases.next_class END
       WHERE (job_leases.lease_until IS NULL OR job_leases.lease_until <= clock_timestamp())
         AND (job_leases.started_at IS NULL OR job_leases.started_at + ${gapMs} * interval '1 millisecond' <= clock_timestamp())
-      RETURNING id, generation, next_class
+      RETURNING id, generation, CASE WHEN ${rotateOnAcquire} THEN (next_class+4)%5 ELSE next_class END AS next_class
     `.execute(tx.db)).rows[0];
     return row ? {...scope,id:row.id,owner,generation:row.generation,nextClass:row.next_class} : null;
   });

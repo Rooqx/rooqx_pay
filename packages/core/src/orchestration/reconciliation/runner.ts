@@ -13,6 +13,7 @@ export type RepairClass = typeof repairClasses[number];
 export interface WorkCounts {processed:number;healed:number;skipped:number;deferred?:number;error:RepairError|null}
 type ReportCounts=WorkCounts & {deferred:number};
 export interface Backlog {remaining:number;oldestAt:number|null}
+/** Budgeted, scope-bound admission. Processors may not reuse it after cancellation. */
 export interface WorkContext extends RepairScope {
   readonly limit:number;
   /** Pass to observeResource so polling and scheduled work share both fences. */
@@ -29,6 +30,7 @@ export interface RepairProcessor {
   backlog(scope:RepairScope,signal:AbortSignal):Promise<Backlog>;
 }
 export type RepairProcessors = Record<RepairClass,RepairProcessor>;
+/** Sweep outcome and measured backlog; unknown counts remain null. */
 export interface RepairReport extends ReportCounts {
   acquired:boolean;remaining:number|null;backlogAgeMs:number|null;durationMs:number;
   byClass:Record<RepairClass,ReportCounts>;
@@ -55,7 +57,7 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
   const byClass=Object.fromEntries(repairClasses.map(k=>[k,blank()])) as RepairReport["byClass"];
   const report:RepairReport={...blank(),acquired:false,remaining:null,backlogAgeMs:null,durationMs:0,byClass};
   if (started>=lastStart || options.signal?.aborted) return {...report,error:"deadline"};
-  const acquired=await acquireLease(db,scope,jobKey);
+  const acquired=await acquireLease(db,scope,jobKey,90000,0,true);
   if (!acquired) return report;
   const lease=acquired;
   report.acquired=true;
@@ -74,6 +76,10 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
   const empty=new Set<RepairClass>();
   let admissions=0;
   const maxAdmissions=25;
+  // At most one idle probe per class plus the one history probe is free.
+  // Bound probes separately so redistributing unused quota cannot spin.
+  const maxPasses=maxAdmissions+repairClasses.length+1;
+  let passes=0;
   let coveragePending=!!options.coverage,moneyAttempted=false;
   // Persisted generation alternates the first money opportunity across restarts.
   // No separate history quota or in-memory toggle can starve real money.
@@ -82,7 +88,8 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
   async function work(kind:RepairClass|"coverage") {
     try {await withFence(db,[lease],async()=>{});}
     catch {controller.abort();return;}
-    if(!canStart() || admissions>=maxAdmissions) return;
+    if(!canStart() || admissions>=maxAdmissions || passes>=maxPasses) return;
+    passes++;
     admissions++;
     const attemptDeadline=Math.min(deadline-reserveMs,Date.now()+requestMs);
     const attemptSignal=AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,attemptDeadline-Date.now()))]);
@@ -109,6 +116,9 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
       counts.deferred+=deferred;
       const error=result.error??(deferred>0?"deadline":null);
       if(error) counts.error=error;
+      // Only a successful empty discovery returns a slot. Failures, skipped
+      // claims and deferrals may have spent provider or database capacity.
+      if(result.processed+result.skipped+deferred===0 && !error) admissions--;
       // Budget cannot improve later in the same sweep. Don't repeatedly admit an unsent row.
       if(deferred>0 || error==="deadline" || result.processed+result.skipped===0) empty.add(kind);
     } catch {
@@ -131,14 +141,10 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
     }
   }
   try {
-    // Persist rotation before work starts, so a crash cannot always starve the same class.
-    await withFence(db,[lease],async tx=>{
-      await tx.db.updateTable("job_leases").set({next_class:next}).where("id","=",lease.id).execute();
-    });
     for(let round=0;round<5 && canStart() && admissions<maxAdmissions;round++) {
       for(const kind of order) if(canStart() && admissions<maxAdmissions && eligible(kind)) await slot(kind);
     }
-    while(admissions<maxAdmissions && canStart() && (empty.size<5 || coveragePending)) {
+    while(passes<maxPasses && admissions<maxAdmissions && canStart() && (empty.size<repairClasses.length || coveragePending)) {
       for(const kind of order) if(admissions<maxAdmissions && canStart() && eligible(kind)) await slot(kind);
     }
     // If the sweep cannot reach history, do not report it as a successful check.
@@ -156,12 +162,13 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
       if(backlog.oldestAt!==null) oldest=oldest===null?backlog.oldestAt:Math.min(oldest,backlog.oldestAt);
     }
     if(!signal.aborted) {
-      report.remaining=remaining;report.backlogAgeMs=oldest===null?(remaining===0?0:null):Math.max(0,Date.now()-oldest);
-      await withFence(db,[lease],async tx=>{
+      report.remaining=remaining;
+      report.backlogAgeMs=await withFence(db,[lease],async tx=>{
         if(signal.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
         const measuredAt=await tx.readClockTimestamp();
         await (options.backlogStore??installedBacklogStore).write(tx,scope,{measuredAt,oldestDueAt:oldest===null?null:new Date(oldest),remaining});
         if(signal.aborted || Date.now()>=deadline) throw new RooqxError("OUTCOME_UNKNOWN");
+        return oldest===null?(remaining===0?0:null):Math.max(0,measuredAt.getTime()-oldest);
       });
       if(remaining>0 && admissions<maxAdmissions && !canStart()) report.error="deadline";
     }
@@ -183,7 +190,11 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
       report.skipped+=report.coverageCounts.skipped;report.deferred+=report.coverageCounts.deferred;
     }
     if(signal.aborted) report.error="deadline";
-    if(!await releaseLease(db,lease,{nextClass:next,error:report.error})) report.error="unavailable";
+    // A recorded operator review is a successful scheduler action, not proof
+    // of complete provider history. Its gap remains visible in coverage health.
+    // A failed or unsent history check must not refresh the sweep success time.
+    const historyFailure=report.coverageError==="review"?null:report.coverageError;
+    if(!await releaseLease(db,lease,{nextClass:next,error:report.error??historyFailure??null})) report.error="unavailable";
     report.durationMs=Date.now()-started;
   }
   return report;

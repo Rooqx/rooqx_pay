@@ -1,3 +1,4 @@
+import { installedPrivacy, type InstalledPrivacyDependencies } from "../../../orchestration/privacy/installed";
 import { coverAccount, type CaseHistoryReader } from "../../../orchestration/reconciliation/coverage";
 import { createQualifiedCaseHistory, type QualifiedCaseHistoryReader } from "../../../orchestration/reconciliation/case-history";
 import type { BacklogStore } from "../../../orchestration/reconciliation/health";
@@ -15,7 +16,7 @@ import { createHookRuntime } from "../../../orchestration/hooks/runtime";
 import type { HookHandler } from "../../../orchestration/hooks";
 import { createPaymentCoordinator, type ResolvePaymentReader } from "../../../orchestration/reconciliation/payment";
 import { createRefundCoordinator, type ResolveRefundReader } from "../../../orchestration/reconciliation/refund";
-import { dueBacklog, dueCandidates, type DueCandidate } from "../../../orchestration/reconciliation/due";
+import { dueBacklog, dueCandidates, readyDueCursor, type ReadyDueCursor } from "../../../orchestration/reconciliation/due";
 import { runRepair, type RepairProcessor } from "../../../orchestration/reconciliation/runner";
 import { withFence, type RepairScope } from "../../../orchestration/reconciliation/leases";
 import { webhookHandler, type WebhookEndpoint } from "./index";
@@ -40,16 +41,24 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   /** Legacy trusted transaction fixture seam; real provider sources use qualifiedCaseHistory. */
   caseHistory?:CaseHistoryReader;backlogStore?:BacklogStore;
   /** Later owners supply actual refund/case, subscription and cleanup processors, not fake empty queues. */
-  otherMoney:RepairProcessor;subscriptions:RepairProcessor;cleanup:RepairProcessor;
+  otherMoney:RepairProcessor;subscriptions:RepairProcessor;cleanup?:RepairProcessor;privacy?:InstalledPrivacyDependencies;
   /** Read-only refund/lifecycle path must acquire observation-only domain authority. */
   readNonPayment:ReadInbox;
 }) {
   const scope={projectId:input.projectId,environment:input.environment};
+  const privacy=options.privacy?installedPrivacy(db,scope,options.privacy):undefined;
+  const cleanup=privacy?.cleanup??options.cleanup;
+  if(!cleanup) throw new RooqxError("VALIDATION_ERROR");
+  const ready=()=>privacy?privacy.ready():Promise.resolve(true);
   const history=options.qualifiedCaseHistory?createQualifiedCaseHistory(db,options.policy,options.qualifiedCaseHistory):options.caseHistory;
   const shutdown=new AbortController();
   const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment);
   const refund=options.resolveRefund?createRefundCoordinator(db,options.resolveRefund):undefined;
-  const hooks=createHookRuntime(db,scope,options.destinations,options.paused,options.redisUrl);
+  const destinations=privacy?new Map([...options.destinations].map(([key,handler])=>[key,async (...args:Parameters<HookHandler>)=>{
+    if(!await ready()) throw new RooqxError("OUTCOME_UNKNOWN");
+    return handler(...args);
+  }] as const)):options.destinations;
+  const hooks=createHookRuntime(db,scope,destinations,options.paused,options.redisUrl,ready);
   const signalAfterCommit=async(deadline:number,signal:AbortSignal)=>{
     try {await hooks.signalDue(deadline,signal);} catch { /* Polling recovers an unavailable accelerator. */ }
   };
@@ -58,20 +67,22 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
     webhook(endpoint:Omit<WebhookEndpoint,"persist">) {
       if(endpoint.binding.projectId!==scope.projectId || endpoint.binding.environment!==scope.environment) throw new RooqxError("VALIDATION_ERROR");
       const handler=webhookHandler({...endpoint,persist:(binding,digest,envelope)=>persistDelivery(db,binding,digest,envelope)});
-      return (request:Request)=>shutdown.signal.aborted?Promise.resolve(new Response(null,{status:503})):handler(request);
+      return async (request:Request)=>!await ready()||shutdown.signal.aborted?new Response(null,{status:503}):handler(request);
     },
     /** Server-authorized return path; caller owns token/permission checks and public status projection. */
     async observe(target:ObservationTarget,deadline:number,signal:AbortSignal,statusOnly=false) {
       if(target.projectId!==scope.projectId || target.environment!==scope.environment) throw new RooqxError("VALIDATION_ERROR");
+      if(!await ready()) throw new RooqxError("OUTCOME_UNKNOWN");
       const cancellation=AbortSignal.any([shutdown.signal,signal]);
       const result=await payment.observe(target,{deadline,reserveMs:1000,signal:cancellation,statusOnly});
       if(result==="applied" || result==="review") await signalAfterCommit(deadline,cancellation);
       return result;
     },
     /** Trusted scheduler entry: all five classes share the rotating job lease and deadline. */
-    sweep: (budget:{deadline:number;requestMs:number;reserveMs:number;signal?:AbortSignal})=>{
+    sweep: async (budget:{deadline:number;requestMs:number;reserveMs:number;signal?:AbortSignal})=>{
+      if(!await ready()) throw new RooqxError("OUTCOME_UNKNOWN");
       // Cursor belongs to this sweep, not to the runtime or a competing job.
-      let cursor: {dueAt:string;id:string;kind:DueCandidate["kind"]}|undefined;
+      let cursor: ReadyDueCursor|undefined;
       return runRepair(db,scope,{
       inbox:{
         async work(c){
@@ -98,7 +109,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
             const remaining=await committed(db,tx=>dueBacklog(tx,scope,"money"));
             return {processed:0,healed:0,skipped:0,deferred:remaining.remaining?1:0,error:remaining.remaining?"unavailable":null};
           }
-          cursor={dueAt:item.due_at,id:item.id,kind:item.kind};
+          cursor=readyDueCursor([item]);
           if(item.kind==="refund" && refund) {
             const target=await committed(db,async tx=>{
               const r=await tx.db.selectFrom("refunds").select(["customer_id","payment_id"]).where("project_id","=",scope.projectId)
@@ -146,18 +157,25 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
         },
         backlog:()=>committed(db,tx=>backlog(tx,scope,"hook_deliveries"))
       },
-      subscriptions:options.subscriptions,cleanup:options.cleanup
+      subscriptions:options.subscriptions,cleanup
     },{...budget,coverage:c=>coverAccount(db,c,options.policy.assignee,history),
       ...(options.backlogStore?{backlogStore:options.backlogStore}:{}),signal:AbortSignal.any([shutdown.signal,...(budget.signal?[budget.signal]:[])])});
     },
     start:hooks.start,async close(){shutdown.abort();await hooks.close();}
   };
   const reconcile=createRecoveryService(runtime.sweep);
-  return {...runtime,reconcile,
+  return {...runtime,reconcile,privacy,
     /** Host supplies the independent status-rate key and actual trusted client address. */
     recoveryRoutes(config:{cronSecret?:string;vercelSecret?:string;rateKey:Buffer;pullVerifyOnStatus:boolean;clientIp(request:Request):string}) {
-      return createRecoveryHandlers({...config,reconcile,status:createStatusReader(db,scope,
-        {rateKey:config.rateKey,pullVerifyOnStatus:config.pullVerifyOnStatus,observe:(target,deadline,signal)=>runtime.observe(target,deadline,signal,true)})});
+      const status=createStatusReader(db,scope,
+        {rateKey:config.rateKey,pullVerifyOnStatus:config.pullVerifyOnStatus,observe:(target,deadline,signal)=>runtime.observe(target,deadline,signal,true)});
+      return createRecoveryHandlers({...config,reconcile,async status(token,ip,signal){
+        // Even a local-only status lookup must not read or admit work from an unfenced restore.
+        if(!await ready()||shutdown.signal.aborted) throw new RooqxError("OUTCOME_UNKNOWN");
+        const result=await status(token,ip,signal);
+        if(!await ready()||shutdown.signal.aborted) throw new RooqxError("OUTCOME_UNKNOWN");
+        return result;
+      }});
     },
     /** Shared doctor and dashboard health, using the host's configured cadence. */
     recoveryHealth:(expectedIntervalMs:number)=>recoveryHealth(db,scope,expectedIntervalMs,options.backlogStore)
