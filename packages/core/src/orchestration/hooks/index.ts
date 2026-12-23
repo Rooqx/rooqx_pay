@@ -1,3 +1,4 @@
+import { missingDateTurn } from "../../infra/database/queue-turn";
 import { randomInt } from "node:crypto";
 import { sql, type Selectable } from "kysely";
 import { RooqxError } from "../../foundation/errors";
@@ -88,6 +89,7 @@ async function claim(db: Db, s: Scope, owner: string, deadline: number, delivery
     // Lock only outbox rows, not financial parents. SKIP LOCKED lets other pollers move on.
     let query = scoped(tx, s).selectAll();
     if (deliveryKey !== undefined) query = query.where("delivery_key", "=", deliveryKey);
+    const missing = deliveryKey === undefined ? await missingDateTurn(tx,s,"repair:due:hooks") : false;
     const row = await query.where(eb => eb.or([
       eb.and([eb("state", "in", ["pending", "failed"]), eb.or([
         eb("next_reconcile_at", "is", null), eb("next_reconcile_at", "<=", sql<Date>`clock_timestamp()`)
@@ -95,7 +97,8 @@ async function claim(db: Db, s: Scope, owner: string, deadline: number, delivery
       eb.and([eb("state", "=", "claimed"), eb.or([
         eb("lease_until", "is", null), eb("lease_until", "<=", sql<Date>`clock_timestamp()`)
       ])])
-    ])).orderBy(sql`coalesce(case when state = 'claimed' then lease_until else next_reconcile_at end, created_at)`)
+    ])).orderBy(sql`((CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END) IS NULL) <> ${missing}`)
+      .orderBy(sql`coalesce(case when state = 'claimed' then lease_until else next_reconcile_at end, created_at)`)
       .orderBy("id").limit(1).forUpdate().skipLocked().executeTakeFirst();
     if (!row) return undefined;
     const now = await tx.readClockTimestamp();

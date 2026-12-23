@@ -577,9 +577,84 @@ export interface AuditLogsTable {
   outcome: string;
 }
 
+/** Owner-provisioned binding; ordinary runtime cannot approve readiness or retention windows. */
+export interface PrivacyScopesTable {
+  project_id: string;
+  environment: "test" | "live";
+  installation_id: string;
+  mutex: Generated<boolean>;
+  ready: Generated<boolean>;
+  readiness_nonce: string | null;
+  sweep_generation: Int8 | null;
+  sweep_epoch: string | null;
+  network_window_ms: number | null;
+  cleanup_generation: Int8 | null;
+  cleanup_count: Generated<number>;
+}
+
+/** Scoped rights evidence; identifiers are opaque protected references. */
+export interface PrivacyRequestsTable {
+  id: string;
+  project_id: string;
+  environment: "test" | "live";
+  customer_id: string;
+  action: "access" | "correct" | "erase" | "hold" | "release";
+  requester_id: string;
+  operator_id: string;
+  jurisdiction: string;
+  due_at: Timestamp;
+  reviewer_id: string;
+  copy_refs: Json;
+  recipient_refs: Json;
+  exception_refs: Json;
+  created_at: DefaultTimestamp;
+  export_facts: Json | null;
+  outcome: "pending" | "handed_off" | "corrected" | "appended" | "held" | "scrubbed" | "released";
+}
+export interface PrivacyHoldsTable {
+  id: string;
+  project_id: string;
+  environment: "test" | "live";
+  record_kind: "capability" | "session" | "network" | "cache" | "diagnostic" | "contact";
+  record_id: string;
+  owner_id: string;
+  reason_ref: string;
+  review_at: Timestamp;
+  released_at: Timestamp | null;
+  released_by: string | null;
+}
+export interface PrivacyRetriesTable {
+  project_id: string;
+  environment: "test" | "live";
+  record_kind: PrivacyHoldsTable["record_kind"];
+  record_id: string;
+  next_at: Timestamp;
+  failures: number;
+}
+export interface PrivacyDiagnosticsTable {
+  id: string;
+  project_id: string;
+  environment: "test" | "live";
+  created_at: DefaultTimestamp;
+  expires_at: Timestamp;
+  approval_ref: string;
+  ciphertext: Buffer;
+}
+export interface PrivacyCorrectionsTable {
+  request_id: string;
+  payment_id: string;
+  evidence_ref: string;
+}
+
 /** Internal Kysely schema, with no SDK export or domain workflow capability. */
 export interface DatabaseSchema {
   projects: ProjectsTable;
+  privacy_scopes: PrivacyScopesTable;
+  privacy_requests: PrivacyRequestsTable;
+  privacy_holds: PrivacyHoldsTable;
+  privacy_retries: PrivacyRetriesTable;
+  privacy_diagnostics: PrivacyDiagnosticsTable;
+  privacy_corrections: PrivacyCorrectionsTable;
   merchant_provider_accounts: MerchantProviderAccountsTable;
   credential_versions: CredentialVersionsTable;
   encrypted_secrets: EncryptedSecretsTable;

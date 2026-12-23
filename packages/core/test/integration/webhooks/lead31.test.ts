@@ -335,7 +335,7 @@ test("R3 actual history uses a money slot; spare slots redistribute and insuffic
   processors.inbox=noop;
   const spare=await run();
   expect(spare.byClass.inbox.processed).toBe(0);
-  expect(spare.processed).toBe(24); // existing ordinary empty probe consumes one conservative admission
+  expect(spare.processed).toBe(25); // verified empty discovery returns its unused admission
   expect(Object.values(spare.byClass).some(c=>c.processed>5)).toBe(true);
   const stopped=await runRepair(db,scope(),processors,{deadline:Date.now()+800,requestMs:700,reserveMs:500,coverage});
   expect(stopped).toMatchObject({acquired:false,error:"deadline",processed:0});

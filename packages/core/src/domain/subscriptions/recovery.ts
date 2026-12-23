@@ -357,6 +357,7 @@ export async function recoverDueSubscriptions(
           SELECT
             s.id,
             s.customer_id,
+            s.next_reconcile_at IS NULL AS missing_date,
             CASE
               WHEN s.next_reconcile_at IS NOT NULL THEN s.next_reconcile_at
               WHEN s.state = 'trialing' THEN coalesce(s.trial_end, s.created_at)
@@ -410,13 +411,23 @@ export async function recoverDueSubscriptions(
           WHERE s.project_id = ${scope.projectId}
             AND s.environment = ${scope.environment}
             AND s.state IN ('incomplete', 'trialing', 'active', 'past_due', 'paused')
+        ), eligible AS MATERIALIZED (
+          SELECT *, (local_due_at IS NOT NULL OR cancel_due_at IS NOT NULL) AS urgent
+          FROM candidates WHERE (lease_free AND provider_due_at <= statement_timestamp())
+            OR local_due_at IS NOT NULL OR cancel_due_at IS NOT NULL
+        ), turn AS (
+          INSERT INTO job_leases(id,project_id,environment,job_key,generation)
+          SELECT ${generateUuidV7()}::uuid,${scope.projectId}::uuid,${scope.environment},'repair:due:subscription-recovery',1
+          WHERE EXISTS(SELECT 1 FROM eligible WHERE NOT urgent)
+            AND (SELECT count(*) FROM eligible WHERE urgent)<${options.limit}
+          ON CONFLICT(project_id,environment,job_key) DO UPDATE SET generation=job_leases.generation+1
+          RETURNING generation%2=1 AS missing
         )
         SELECT id, customer_id
-        FROM candidates
-        WHERE (lease_free AND provider_due_at <= statement_timestamp())
-           OR local_due_at IS NOT NULL
-           OR cancel_due_at IS NOT NULL
-        ORDER BY least(
+        FROM eligible
+        -- Urgent-only runs do not spend a normal lane's next opportunity.
+        ORDER BY CASE WHEN urgent THEN 0
+          WHEN missing_date = (SELECT missing FROM turn) THEN 1 ELSE 2 END, least(
           CASE WHEN lease_free AND provider_due_at <= statement_timestamp() THEN provider_due_at ELSE 'infinity'::timestamptz END,
           coalesce(local_due_at, 'infinity'::timestamptz),
           coalesce(cancel_due_at, 'infinity'::timestamptz)
