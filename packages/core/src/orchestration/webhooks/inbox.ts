@@ -66,7 +66,7 @@ export async function persistDelivery(db: InboxDatabase, binding: MerchantBindin
 }
 
 /** Previous scheduling metadata allows a fenced release when no read started. */
-export type InboxClaim = InboxRow & { previous: Pick<InboxRow, "state" | "attempts" | "last_admitted_at" | "next_reconcile_at"> };
+export type InboxClaim = InboxRow & { previous: Pick<InboxRow, "state" | "attempts" | "last_admitted_at" | "next_reconcile_at" | "lease_until"> };
 
 /** Admit one due row under a short, DB-clock lease; no network work runs under the lock. */
 export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<InboxClaim | undefined> {
@@ -80,7 +80,9 @@ export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<
         eb.and([eb("state", "=", "claimed"), eb.or([eb("lease_until", "is", null), eb("lease_until", "<=", sql<Date>`clock_timestamp()`)])])
       ]))// Alternate missing and dated work; expired claims use their lease deadline.
       .orderBy(sql`( (CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END) IS NULL ) <> ${missing}`)
-      .orderBy(sql`coalesce(CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END,created_at)`).orderBy("id").limit(1).forUpdate().skipLocked().executeTakeFirst();
+      // An unsent contended row retains its due age but moves behind independent due work.
+      .orderBy(sql`greatest(coalesce(CASE WHEN state='claimed' THEN lease_until ELSE next_reconcile_at END,created_at),
+        coalesce(last_admitted_at,created_at))`).orderBy("id").limit(1).forUpdate().skipLocked().executeTakeFirst();
     if (!candidate) return;
     const now = await tx.readClockTimestamp();
     const claimed = await tx.db.updateTable("webhook_events").set({ state: "claimed", generation: encodePgInt8(decodePgInt8(candidate.generation) + 1n),
@@ -89,23 +91,26 @@ export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<
       .where("project_id", "=", scope.projectId).where("environment", "=", scope.environment).where("id", "=", candidate.id)
       .returningAll().executeTakeFirstOrThrow();
     return { ...claimed, previous: { state: candidate.state, attempts: candidate.attempts,
-      last_admitted_at: candidate.last_admitted_at, next_reconcile_at: candidate.next_reconcile_at } };
+      last_admitted_at: candidate.last_admitted_at, next_reconcile_at: candidate.next_reconcile_at, lease_until: candidate.lease_until } };
   });
 }
 
 /** Release a claim that never started work; preserve due time and attempt count.
  * Keep the incremented generation so an expired previous owner cannot regain authority.
  */
-export async function releaseUnsentInbox(db: InboxDatabase, claim: InboxClaim): Promise<boolean> {
+export async function releaseUnsentInbox(db: InboxDatabase, claim: InboxClaim, reason: "deadline" | "contention" = "deadline"): Promise<boolean> {
   return committed(db, async tx => {
     const previous = claim.previous;
     const updated = await tx.db.updateTable("webhook_events").set({
       state: previous.state === "claimed" ? "failed" : previous.state,
-      lease_owner: null, lease_until: null, attempts: previous.attempts, last_admitted_at: previous.last_admitted_at,
-      next_reconcile_at: previous.state === "claimed" ? null : previous.next_reconcile_at
+      lease_owner: null, lease_until: null, attempts: previous.attempts,
+      // Persist rotation across worker restarts without consuming retry allowance or changing health age.
+      last_admitted_at: reason === "contention" ? sql<Date>`clock_timestamp()` : previous.last_admitted_at,
+      next_reconcile_at: previous.state === "claimed" ? previous.lease_until : previous.next_reconcile_at
     }).where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
       .where("account_id", "=", claim.account_id).where("id", "=", claim.id).where("state", "=", "claimed")
       .where("generation", "=", claim.generation).where("lease_owner", "=", claim.lease_owner)
+      .where("lease_until", ">", sql<Date>`clock_timestamp()`)
       .returning("id").executeTakeFirst();
     return updated !== undefined;
   });
@@ -133,12 +138,15 @@ export async function completeInboxTx(tx: InboxTx, claim: InboxRow, apply: (tx: 
   const checkpoints = [5, 20, 80, 360, 1440, 2880, 4320].map(minutes => current.created_at.getTime() + minutes * 60_000);
   const next = checkpoints.find(at => at > now.getTime());
   if (result === "retry" && next === undefined) result = "review";
-  await tx.db.updateTable("webhook_events").set({
+  const updated = await tx.db.updateTable("webhook_events").set({
     state: result === "retry" ? "failed" : result, lease_until: null, lease_owner: null,
     next_reconcile_at: result === "retry" ? new Date(next!) : null,
     ignore_reason: result === "ignored" ? "known_irrelevant" : null,
     last_error_code: result === "retry" ? "unresolved" : result === "review" ? "verification_required" : null
-  }).where("project_id", "=", claim.project_id).where("environment", "=", claim.environment).where("id", "=", claim.id).execute();
-  if (!canCommit()) throw new RooqxError("OUTCOME_UNKNOWN");
+  }).where("project_id", "=", claim.project_id).where("environment", "=", claim.environment).where("id", "=", claim.id).executeTakeFirst();
+  // A suppressed update or a trigger/lock wait past expiry cannot acknowledge domain effects.
+  if (updated.numUpdatedRows !== 1n || await tx.readClockTimestamp() >= current.lease_until || !canCommit()) {
+    throw new RooqxError("OUTCOME_UNKNOWN");
+  }
   return result;
 }

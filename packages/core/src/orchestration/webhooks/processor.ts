@@ -19,6 +19,10 @@ export type Reconciliation =
   | { kind: "refund"; proof: Observation; expected: ObservationExpectation; target: RefundScope;
       refundId: string; fact: RefundEvidence | RefundReversalEvidence };
 
+// Only a trusted internal coordinator may supply database-only subscription application.
+export type CoordinatedReconciliation = Reconciliation | {kind:"subscription"; apply:(tx:InboxTx)=>Promise<Completion>};
+export type FinishInbox = (tx:InboxTx, action:CoordinatedReconciliation)=>Promise<Completion|"stale">;
+
 /** Only read operations belong here. Bind the original account and credential, match the local resource,
  * and honor deadline and signal in the transport. No network is allowed in coordinator transactions.
  */
@@ -31,7 +35,8 @@ function digest(parts: readonly string[]): string {
 }
 
 /** Apply a verified read through the existing coordinators, not a second financial write path. */
-async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, action: Reconciliation): Promise<Completion> {
+async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, action: CoordinatedReconciliation): Promise<Completion> {
+  if(action.kind==="subscription") return envelope.hints[0]?.resource==="subscription"?action.apply(tx):"review";
   if (action.kind !== "payment" && action.kind !== "refund") return action.kind;
   const { proof, expected, target, fact } = action;
   if (target.projectId !== claim.project_id || target.environment !== claim.environment ||
@@ -169,14 +174,13 @@ export interface InboxBatch {
   signal: AbortSignal;
   read: ReadInbox;
   /** Optional resource coordinator: finish must run inside its fenced transaction. */
-  coordinate?: (input: Parameters<ReadInbox>[0], finish: (tx: InboxTx, action: Reconciliation) =>
-    Promise<Completion|"stale">) => Promise<Completion|"stale"|"busy">;
+  coordinate?: (input: Parameters<ReadInbox>[0], finish: FinishInbox) => Promise<Completion|"stale"|"busy">;
 }
 
 /** Process due work one row at a time; retain failed or expired claims for subsequent recovery. */
 export async function processInbox(db: InboxDatabase, batch: InboxBatch) {
   const counts = { claimed: 0, processed: 0, ignored: 0, retry: 0, review: 0, stale: 0, errors: 0,
-    deferred: 0, error: null as "deadline" | "partial_failure" | null };
+    deferred: 0, error: null as "deadline" | "unavailable" | "partial_failure" | null };
   if (!Number.isSafeInteger(batch.limit) || batch.limit < 0 || batch.limit > 100 || !Number.isSafeInteger(batch.deadline)) throw new Error("Invalid inbox budget");
   const scope = { ...batch.scope };
   const commitReserve = 1_000;
@@ -190,8 +194,11 @@ export async function processInbox(db: InboxDatabase, batch: InboxBatch) {
     // A DB lock wait or transaction can consume the available window. Release
     // without counting an attempt or pushing the next due time if no read began.
     if (!canRead()) {
-      counts.deferred++; counts.error = "deadline";
-      try { if (!await releaseUnsentInbox(db, claim)) counts.stale++; } catch { counts.errors++; }
+      counts.error = "deadline";
+      try {
+        if (await releaseUnsentInbox(db, claim)) counts.deferred++;
+        else counts.stale++;
+      } catch { counts.errors++; }
       break;
     }
     counts.claimed++;
@@ -204,10 +211,16 @@ export async function processInbox(db: InboxDatabase, batch: InboxBatch) {
       if (batch.coordinate) {
         try {
           const result = await batch.coordinate({scope,accountId:claim.account_id,envelope:structuredClone(envelope.data),deadline,signal},
-            (tx, supplied)=>completeInboxTx(tx,claim,t=>apply(t,claim,envelope.data,structuredClone(supplied)),canCommit));
+            (tx, supplied)=>completeInboxTx(tx,claim,t=>apply(t,claim,envelope.data,supplied.kind==="subscription"?supplied:structuredClone(supplied)),canCommit));
           if (result === "busy") {
-            if (!await releaseUnsentInbox(db,claim)) counts.stale++;
-            counts.claimed--; counts.deferred++; break;
+            // Resource/account admission was refused before a qualified read. Rotate
+            // the unsent row durably; the runner still spends this slot and stops this class.
+            const contention = canRead() && !signal.aborted && Date.now() + commitReserve < deadline;
+            if (await releaseUnsentInbox(db, claim, contention ? "contention" : "deadline")) counts.deferred++;
+            else counts.stale++;
+            counts.error = contention ? "unavailable" : "deadline";
+            counts.claimed--;
+            break;
           }
           counts[result]++;
         } catch { counts.errors++; }
