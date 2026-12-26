@@ -4,7 +4,7 @@ import { z } from "zod";
 import { routeProvider } from "../../src/infra/providers/router";
 import { createCanonicalMoney } from "../../src/foundation/money";
 import { createHmac,randomBytes } from "node:crypto";
-import { afterAll,beforeAll,expect,test } from "vitest";
+import { afterAll,beforeAll,describe,expect,test } from "vitest";
 import { generateReference } from "../../src/foundation/reference";
 import type { QualifiedSubscriptionReader } from "../../src/orchestration/reconciliation/subscriptions";
 import { RooqxError } from "../../src/foundation/errors";
@@ -29,6 +29,14 @@ import { installedCleanup } from "../../src/orchestration/reconciliation/cleanup
 import { checkoutCapabilityDigest } from "../../src/orchestration/reconciliation/status";
 import { createProviderHttpClient } from "../../src/infra/providers/http-client";
 import { conversionTimeEligible,conversionCaptureWindowOpen } from "../../src/domain/settlement";
+import { resourceKey } from "../../src/orchestration/reconciliation/leases";
+
+// A sweep admits at most 25 items. Older due rows from the matrix can use
+// those slots before the one attempt this single-sweep test must recover.
+describe("scheduled recovery",()=>registerConversionTests("scheduled"));
+describe("conversion matrix",()=>registerConversionTests("matrix"));
+
+function registerConversionTests(suite:"scheduled"|"matrix") {
 const schema="e2_stage3";
 let h:PostgresHarness, pool:Pool, db:DatabaseClient<DatabaseSchema>, removals:PoolRemovals, projectId:string;
 const epoch={installationId:"synthetic-stage3",nonce:id()};
@@ -123,7 +131,6 @@ async function gap(a:ConversionApproval,s:ConversionSend) {
   const until=new Date(Math.max(Date.now(),new Date(r.rows[0]!.at).getTime())+50);
   await waitFor(until.toISOString());
 }
-import { resourceKey } from "../../src/orchestration/reconciliation/leases";
 async function runtime(a:ConversionApproval,read:(r:ConversionReadRequest)=>Promise<ConversionCaptureProof|{kind:"pending"|"review"}>,readerCredential=()=>credential(a),database=db,subscriptionReader?:QualifiedSubscriptionReader) {
   const workerPool=new Pool({connectionString:h.databaseUrl,max:2,options:`-c role=${roles.cleanup}`});
   const worker=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",database:workerPool,schema}));
@@ -194,6 +201,20 @@ async function two(f:Awaited<ReturnType<typeof fixture>>) {
   expect((await Promise.all([p1,p2])).map(r=>r.kind)).toEqual(["sent","sent"]);expect(sends).toBe(2);
   expect(s1.requestKey).not.toBe(s2.requestKey);
   return {a,b,s1,s2,g1:graph(s1),g2:graph(s2)};
+}
+
+if(suite==="scheduled") {
+test("scheduled money recovery of original committed attempt without invoice hint, no fallback send",async()=>{
+  const f=await fixture(4000),a=await f.purchase(),s=await sent(a),g=graph(s);
+  const rt=await runtime(a,async r=>r.attemptId===s.attemptId?g:{kind:"review"});
+  try{
+    await waitFor(s.trialEnd);await rt.sweep();
+    expect(await snapshot(a)).toMatchObject({payments:1,receipts:1,active:1,conversions:1,surplus:0});
+    expect((await pool.query(`SELECT request_key,attempts FROM ${schema}.provider_transactions WHERE id=$1`,[s.attemptId])).rows[0])
+      .toEqual({request_key:s.requestKey,attempts:1});
+  }finally{await rt.close();}
+});
+  return;
 }
 
 for(const reverse of [false,true]) test(`two verified captures via installed routes, expiry ${reverse?"before":"after"} settlement, order ${reverse?"B/A":"A/B"}`,async()=>{
@@ -871,17 +892,6 @@ test("genuine attributable amount mismatch retains actual quarantined money and 
   }finally{await rt.close();}
 });
 
-test("scheduled money recovery of original committed attempt without invoice hint, no fallback send",async()=>{
-  const f=await fixture(4000),a=await f.purchase(),s=await sent(a),g=graph(s);
-  const rt=await runtime(a,async r=>r.attemptId===s.attemptId?g:{kind:"review"});
-  try{
-    await waitFor(s.trialEnd);await rt.sweep();
-    expect(await snapshot(a)).toMatchObject({payments:1,receipts:1,active:1,conversions:1,surplus:0});
-    expect((await pool.query(`SELECT request_key,attempts FROM ${schema}.provider_transactions WHERE id=$1`,[s.attemptId])).rows[0])
-      .toEqual({request_key:s.requestKey,attempts:1});
-  }finally{await rt.close();}
-});
-
 test("signed invoice metadata alone with approved session but no genuine Stage 2 attempt never creates authority",async()=>{
   const f=await fixture(10000),a=await f.purchase();
   const fabricated:ConversionSend={attemptId:id(),paymentId:id(),commandId:id(),reference:"rqx-pay-"+id().replaceAll("-",""),
@@ -954,3 +964,4 @@ test("winner item can support separately verified later invoice; first invoice r
     expect(renewalReads).toBe(1);expect(await snapshot(x.a)).toMatchObject({payments:3,receipts:2,surplus:1,conversions:1});
   }finally{await rt.close();}
 });
+}
