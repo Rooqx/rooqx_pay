@@ -1,6 +1,6 @@
 # Internal installer contract
 
-Import `installationMigrations` from `004_privacy_storage.ts` for fresh installs and upgrades. The registration in `002_recovery_backlog.ts` remains the historical v1/v2 sequence for upgrade tests. Version 2 adds nullable scoped sweep backlog measurements and only runtime column UPDATE grants. Existing samples are unknown; failed migration transactions roll back DDL and history together. Do not edit applied migration definitions.
+Import `installationMigrations` from `005_trial_conversion_authority.ts` for fresh installs and upgrades. The registration in `002_recovery_backlog.ts` remains the historical v1/v2 sequence for upgrade tests. Version 2 adds nullable scoped sweep backlog measurements and only runtime column UPDATE grants. Existing samples are unknown; failed migration transactions roll back DDL and history together. Do not edit applied migration definitions.
 
 `createInitialMigration(roles)` defines version 1, `001_init`, for the unchanged
 `runMigrations` installer. This is an internal source consumer, with no SDK export
@@ -205,3 +205,34 @@ the host's recovery authority. If any step fails, remain offline and retain
 all evidence. Roll back operationally by disabling workers and closing readiness;
 never grant legacy EXECUTE, delete the journal, drop populated privacy tables,
 or revert to a reader that accepts conflicting approvals.
+
+### Version 5 trial conversion authority (isolated E2 Stage 1)
+
+Use the new internal sequence only in disposable test databases for Stage 1.
+Versions 1–4 and their checksums are unchanged. Legacy attempts remain unmarked;
+no backfill, feature activation, provider calls or new financial effects occur.
+An owner-reviewed future deployment must separately qualify the rollout.
+
+Marked attempts are checkout-only, with exact scoped claim/customer/plan,
+command, customer/account/remote link and inherited session/order/revision,
+account, plan and API credential foreign keys. The insert-only policy snapshot
+uses bounded_preexpiry_v1: finite authorization before T, exclusive capture
+ceiling T+15 minutes, independent activation ceiling capture ceiling+72 hours.
+A first send must be at/after authorization and before T. Aliases bind once,
+are account-scoped unique, and invoice requires candidate subscription. A
+single claim may have multiple distinct orders/sessions/commands. Existing
+role grants remain; runtime may update only the two additional late aliases.
+The schema does NOT certify consent, command owner/operation/hash, original
+trial JSON terms/account/revision, order mode/price, credential eligibility,
+provider proof, captured time, verified paid period, cancellation, winner or
+settlement. These require later guarded application paths under locks; never
+treat a structurally valid row as proof. No route is enabled.
+
+The owner remains privileged. Upgrade with the pinned installer transaction
+and advisory lock; confirm rollback or reconcile commit uncertainty against
+history/checksum/catalog before retry. Build and validate indexes with a
+representative restore and reviewed lock/statement budget before rollout.
+Do not drop authority on downgrade or run pre-v5 readers with marked pending
+attempts. Stop admission, retain recovery-compatible readers, and preserve
+original money accountability. Keep E2 disabled until independent approval
+of later stages and provider capability.

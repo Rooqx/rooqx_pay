@@ -384,3 +384,59 @@ test("C01 F11: partial refund retains sole-source access; final loss leaves inde
   expect(await check(db, f.owner, "pro")).toBe(true);
   expect(await list(db, f.owner)).toMatchObject({features: ["pro"]});
 });
+
+// The ordinary coverage checkpoint is not a provider retry. First discovery
+// must schedule repair now, even when previously healthy coverage ended later.
+for (const state of ["active", "trialing"] as const) {
+  test("E1d first missing-date discovery advances only an ordinary " + state + " boundary", async () => {
+    const f = await fixture();
+    const end = new Date(Date.now() + 3600_000);
+    const subscriptionId = await sub(f, {
+      state, ...(state === "active" ? {paid_from:null,paid_through:end} : {trial_start:null,trial_end:end}),
+      next_reconcile_at:end,
+    });
+    const snapshot = async () => (await h.client.query(
+      `SELECT next_reconcile_at::text AS due, next_reconcile_at<=clock_timestamp() AS ready, last_error_code, renewal_state, generation, attempts, lease_owner, lease_until FROM ${schema}.subscriptions WHERE id=$1`,[subscriptionId])).rows[0];
+    const before = await snapshot();
+    expect(before.ready).toBe(false);
+    expect(await check(db,f.owner,"pro")).toBe(false);
+    const scheduled = await snapshot();
+    expect(scheduled).toEqual({...before,due:expect.any(String),ready:true,last_error_code:"missing_dates"});
+    expect(scheduled.due).not.toBe(before.due);
+    for(let n=0;n<3;n++){
+      expect(await list(db,f.owner)).toEqual({features:[],spendableCredits:0n});
+      expect(await check(db,f.owner,"pro")).toBe(false);
+    }
+    expect(await snapshot()).toEqual(scheduled);
+  });
+}
+
+test("E1d missing-date scheduling preserves exact overdue age, error and lease fences", async () => {
+  const f = await fixture();
+  const s = await sub(f,{paid_from:null,paid_through:null, next_reconcile_at:null});
+  const snapshot = async () => (await h.client.query(
+    `SELECT next_reconcile_at::text AS due, created_at::text AS created, last_error_code, renewal_state, generation, attempts, lease_owner, lease_until::text AS expiry FROM ${schema}.subscriptions WHERE id=$1`,[s])).rows[0];
+  const initial=await snapshot();
+  expect(initial.due).toBeNull();
+  expect(await list(db,f.owner)).toEqual({features:[],spendableCredits:0n});
+  const diagnosed=await snapshot();
+  expect(diagnosed).toEqual({...initial,due:initial.created,last_error_code:"missing_dates"});
+  // Use a real PostgreSQL microsecond timestamp (JS Date cannot round-trip it).
+  await h.client.query(`UPDATE ${schema}.subscriptions SET next_reconcile_at='2020-01-01T00:00:00.123456Z',last_error_code=NULL WHERE id=$1`,[s]);
+  const overdue=await snapshot();
+  expect(await check(db,f.owner,"pro")).toBe(false);
+  expect(await snapshot()).toEqual({...overdue,last_error_code:"missing_dates"});
+  await h.client.query(`UPDATE ${schema}.subscriptions SET renewal_state='missing_dates', last_error_code='verification_required', generation=9, attempts=2, lease_owner=$2, lease_until=clock_timestamp()+interval '1 hour' WHERE id=$1`,[s,id()]);
+  const held=await snapshot();
+  for(let n=0;n<3;n++){
+    expect(await check(db,f.owner,"pro")).toBe(false);
+    expect((await list(db,f.owner)).features).toEqual([]);
+  }
+  expect(await snapshot()).toEqual(held);
+  // If the checkpoint is genuinely absent, initialize it without replacing
+  // the existing failure category, ownership or historical attempt metadata.
+  await h.client.query(`UPDATE ${schema}.subscriptions SET next_reconcile_at=NULL WHERE id=$1`,[s]);
+  const unscheduled=await snapshot();
+  expect(await check(db,f.owner,"pro")).toBe(false);
+  expect(await snapshot()).toEqual({...unscheduled,due:unscheduled.created});
+});

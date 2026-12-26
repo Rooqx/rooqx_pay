@@ -1,3 +1,4 @@
+import type { ResolveConversionReader } from "../../../orchestration/reconciliation/conversion";
 import { createSubscriptionProcessor, type QualifiedSubscriptionReader } from "../../../orchestration/reconciliation/subscriptions";
 import { installedPrivacy, type InstalledPrivacyDependencies } from "../../../orchestration/privacy/installed";
 import { coverAccount, type CaseHistoryReader } from "../../../orchestration/reconciliation/coverage";
@@ -34,7 +35,7 @@ async function backlog(tx:InboxTx, scope:RepairScope, table:"webhook_events"|"ho
 /** Internal, scope-bound composition for the host. External authentication, scheduling and qualified transport remain the caller's responsibility; this is not a public SDK route.
  */
 export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
-  policy:SettlementPolicy;resolvePayment:ResolvePaymentReader;resolveRefund?:ResolveRefundReader;destinations:ReadonlyMap<string,HookHandler>;
+  policy:SettlementPolicy;resolvePayment:ResolvePaymentReader;resolveConversion?:ResolveConversionReader;resolveRefund?:ResolveRefundReader;destinations:ReadonlyMap<string,HookHandler>;
   paused:()=>boolean;redisUrl?:string;
   /** Qualified account history and optional schema-owner backlog persistence. */
   qualifiedCaseHistory?:QualifiedCaseHistoryReader;
@@ -53,7 +54,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   const history=options.qualifiedCaseHistory?createQualifiedCaseHistory(db,options.policy,options.qualifiedCaseHistory):options.caseHistory;
   const subscriptionProcessor=createSubscriptionProcessor(db,scope,options.policy,options.subscriptionReader);
   const shutdown=new AbortController();
-  const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment);
+  const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment,options.resolveConversion);
   const refund=options.resolveRefund?createRefundCoordinator(db,options.resolveRefund):undefined;
   const destinations=privacy?new Map([...options.destinations].map(([key,handler])=>[key,async (...args:Parameters<HookHandler>)=>{
     if(!await ready()) throw new RooqxError("OUTCOME_UNKNOWN");
@@ -89,7 +90,7 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
         async work(c){
           const r=await processInbox(db,{scope,limit:c.limit,deadline:c.deadline,signal:c.signal,
             read:payment.readInbox,coordinate:async (input,finish)=>{
-              if(input.envelope.hints[0]?.resource==="payment") return payment.coordinate(c.job)(input,finish);
+              if(input.envelope.hints[0]?.resource==="payment" || (input.envelope.hints[0]?.resource==="subscription" && await payment.conversionHint(input))) return payment.coordinate(c.job)(input,finish);
               if(input.envelope.hints[0]?.resource==="refund" && refund) return refund.coordinate(c.job)(input,finish);
               if(input.envelope.hints[0]?.resource==="subscription" && options.subscriptionReader){
                 return subscriptionProcessor.observeHint(c,input,finish);

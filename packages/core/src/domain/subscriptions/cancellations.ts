@@ -225,7 +225,33 @@ async function reserveCancellation(
 
   await lockCustomer(tx, owner);
   const sub = await lockTrialSubscription(tx, owner, subscriptionId);
-  if (command.state === "completed" || command.state === "review") return { kind: command.state };
+  // Existing completed legacy command with no event is allowed as historical
+  // fallback; an existing veto fact must agree exactly with the scoped command.
+  async function terminalVeto(create:boolean) {
+    if(sub.remote_id!==null||!["canceled","expired"].includes(sub.state)) return;
+      const terms=sub.trial_terms;
+      if(terms && typeof terms==="object" && !Array.isArray(terms) && terms.version===1 && terms.kind==="cardless" &&
+        sub.account_id===null && sub.paid_from===null && sub.paid_through===null) {
+        const claim=await tx.db.selectFrom("trial_claims").select("id").where("project_id","=",owner.projectId)
+          .where("environment","=",owner.environment).where("customer_id","=",owner.customerId)
+          .where("subscription_id","=",sub.id).where("plan_key","=",sub.plan_key).executeTakeFirst();
+        if(!claim) invalid();
+        const key="cancel:conversion-veto:"+command.id;
+        const facts={version:1,claimId:claim.id,subscriptionId:sub.id,commandId:command.id,mode,disposition:"local_terminal"};
+        const prior=await tx.db.selectFrom("subscription_events").selectAll().where("project_id","=",owner.projectId)
+          .where("environment","=",owner.environment).where("customer_id","=",owner.customerId)
+          .where("subscription_id","=",sub.id).where("fact_key","=",key).executeTakeFirst();
+        if(prior) {
+          const saved=prior.facts;
+          if(prior.kind!=="trial_conversion_vetoed" || prior.source!=="local" || !saved || typeof saved!=="object" ||
+            Array.isArray(saved) || Object.entries(facts).some(([k,v])=>saved[k]!==v)) trialConflict();
+        } else if(create) await recordTrialEvent(tx,owner,sub.id,{key,kind:"trial_conversion_vetoed",source:"local",at:await tx.readClockTimestamp(),correlationId,facts});
+      }
+  }
+  if (command.state === "completed" || command.state === "review") {
+    if(command.state==="completed") await terminalVeto(false);
+    return { kind: command.state };
+  }
 
   const competing = await tx.db
     .selectFrom("idempotency_keys")
@@ -244,6 +270,7 @@ async function reserveCancellation(
   const localOnly = sub.remote_id === null;
   if (localOnly) {
     if (sub.state === "canceled" || sub.state === "expired") {
+      await terminalVeto(true);
       await tx.db.updateTable("idempotency_keys").set({ state: "completed", resource_id: sub.id, outcome: "applied", next_reconcile_at: null }).where("id", "=", command.id).execute();
       return { kind: "completed" };
     }

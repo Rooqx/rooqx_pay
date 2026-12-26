@@ -1,6 +1,7 @@
 import { Pool, type Client, type PoolClient } from "pg";
 import { expect } from "vitest";
 import { installationMigrations } from "../../src/infra/database/migrations/004_privacy_storage";
+import { installationMigrations as throughV5 } from "../../src/infra/database/migrations/005_trial_conversion_authority";
 import { createInitialMigration } from "../../src/infra/database/migrations/001_init";
 import { createMigrationAuthority, runMigrations } from "../../src/infra/database/migrations/runner";
 import type { InstallationRoles } from "../../src/infra/database/migrations/grants";
@@ -36,6 +37,18 @@ export async function install(h: PostgresHarness, schema = "rooqx_pay", initialO
   try {
     const result = await runMigrations({authority, migrations: initialOnly?[createInitialMigration(roles)]:installationMigrations(roles)});
     expect(result.status).toBe("applied");
+  } finally {
+    await authority.close();
+    await pool.end();
+  }
+}
+
+/** Stage 1 explicit v5 install; historical fixtures retain their v4 defaults. */
+export async function installConversionSchema(h: PostgresHarness, schema: string): Promise<void> {
+  const pool = ownerPool(h);
+  const authority = createMigrationAuthority({pool, schema, expectedOwner: roles.owner});
+  try {
+    expect(await runMigrations({authority, migrations: throughV5(roles)})).toMatchObject({status:"applied"});
   } finally {
     await authority.close();
     await pool.end();

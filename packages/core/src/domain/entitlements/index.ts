@@ -78,12 +78,17 @@ async function resolve(tx: CheckoutTx, owner: CustomerRef): Promise<EntitlementL
     const lifecycle = evaluateSubscriptionLifecycle(effective ?
       {...sub, paid_from: effective.paidFrom, paid_through: effective.paidThrough} : sub,
       now, effective?.planRevisionId ?? sub.plan_revision_id);
-    if (lifecycle.missingDates && (sub.last_error_code !== "missing_dates" || sub.next_reconcile_at === null)) {
-      // Use the lifecycle worker's existing repair queue, without changing access state or
-      // manufacturing a provider observation. Never postpone an already scheduled repair.
+    // A clean row may only have an ordinary coverage boundary scheduled. Discover
+    // missing evidence immediately there, but never let access checks advance a
+    // worker's retry or escalation checkpoint (or override its failure category).
+    const firstDiscovery = sub.last_error_code === null && sub.renewal_state === null && sub.lease_owner === null;
+    if (lifecycle.missingDates && (sub.next_reconcile_at === null || firstDiscovery)) {
+      // Keep an earlier overdue timestamp at full database precision. With no
+      // checkpoint, use the existing discovery fallback, capped at decision time.
       await tx.db.updateTable("subscriptions").set({
-        next_reconcile_at: sql<Date>`least(next_reconcile_at, ${instant}::timestamptz)`,
-        last_error_code: "missing_dates"
+        next_reconcile_at: sql<Date>`least(coalesce(next_reconcile_at,
+          case when state = 'trialing' then trial_end else paid_through end, created_at), ${instant}::timestamptz)`,
+        ...(sub.last_error_code === null ? { last_error_code: "missing_dates" } : {})
       }).where("id", "=", sub.id).where("project_id", "=", scoped.project_id)
         .where("environment", "=", scoped.environment).where("customer_id", "=", scoped.customer_id).execute();
     }

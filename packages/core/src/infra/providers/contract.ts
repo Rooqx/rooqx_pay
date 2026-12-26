@@ -383,3 +383,75 @@ export function stripeTrialFact(evidence: Observation, actual: { customerId: str
   return { kind: "trial", evidence, customerId: intended.customerId, subscriptionId: intended.subscriptionId,
     itemId: intended.itemId, planRevision: intended.planRevision, trialEnd: intended.trialEnd };
 }
+
+/** Internal Stage 2 synthetic one-shot dispatch only; no live adapter or public API uses this contract. */
+export type ConversionSend = Readonly<{
+  attemptId:string;paymentId:string;commandId:string;reference:string;requestKey:string;
+  projectId:string;environment:"test";accountId:string;merchantRef:string;remoteCustomerId:string;
+  credentialVersion:number;providerPlanId:string;amountMinor:string;currency:string;
+  route:Readonly<{method:"card";region:string;apiVersion:string}>;trialEnd:string;captureBy:string;activationCeiling:string;dispatchBy:string;
+  noRecurringDebits:true;
+}>;
+
+/** Only an injected synthetic capability can be configured. No adapter, URL, credential bytes or retry. */
+export interface SyntheticConversionProvider {
+  readonly kind:"synthetic-trial-conversion-v1";
+  readonly noFutureDebits:true;
+  readonly qualification:Readonly<{projectId:string;accountId:string;merchantRef:string;credentialVersion:number;
+    method:"card";region:string;apiVersion:string}>;
+  send(input:ConversionSend):Promise<void>;
+}
+
+/** Authenticated synthetic first-invoice graph. Each edge is independently read by the
+ * qualified transport; neither invoice metadata nor an initialization ACK is proof. */
+export interface ConversionCaptureGraph {
+  kind:"captured_first_invoice";
+  scope:{projectId:string;environment:"test";accountId:string;merchantRef:string;provider:"stripe";apiVersion:string};
+  session:{id:string;reference:string;requestKey:string;customerId:string;subscriptionId:string};
+  subscription:{id:string;customerId:string;itemId:string;noFutureDebits:true};
+  item:{id:string;subscriptionId:string;providerPlanId:string;quantity:1};
+  invoice:{id:string;subscriptionId:string;customerId:string;itemId:string;intentId:string;reason:"subscription_create";paid:true;prorated:false;amountMinor:string;currency:string;periodStart:string;periodEnd:string};
+  intent:{id:string;invoiceId:string;customerId:string;chargeId:string};
+  charge:{id:string;intentId:string;customerId:string;captured:true;amountMinor:string;currency:string;capturedAt:string};
+}
+/** The same independently authenticated money graph, but coverage is not yet proven.
+ * Supplied dates are hints only; no billing interval may be created from this variant. */
+export type ConversionCapturePendingCoverage = Omit<ConversionCaptureGraph,"kind"|"invoice"> & {
+  kind:"captured_first_invoice_pending_coverage";
+  invoice:Omit<ConversionCaptureGraph["invoice"],"periodStart"|"periodEnd"> & {periodStart?:string;periodEnd?:string};
+};
+export type ConversionCaptureProof = ConversionCaptureGraph|ConversionCapturePendingCoverage;
+/** Independently authenticated terminal first-collection failure, not an ACK,
+ * a status notification, an action-required intent, or a reference-only miss.
+ * An irrevocably void first invoice and canceled intent establish zero funds
+ * for this observation. Later independently authenticated money still wins
+ * the financial correction path; no retry/dispatch authority is conveyed. */
+export type ConversionNoncaptureFailure = {
+  kind:"verified_noncapture_failure";attemptId:string;
+  scope:ConversionCaptureGraph["scope"];session:ConversionCaptureGraph["session"];
+  subscription:ConversionCaptureGraph["subscription"];item:ConversionCaptureGraph["item"];
+  invoice:Omit<ConversionCaptureGraph["invoice"],"paid"|"periodStart"|"periodEnd"> &
+    {paid:false;state:"void";amountPaidMinor:"0"};
+  intent:Omit<ConversionCaptureGraph["intent"],"chargeId"> &
+    {chargeId:null;status:"canceled";amountReceivedMinor:"0"};
+  terminalAt:string;
+};
+export type ConversionReadProof = ConversionCaptureProof|ConversionNoncaptureFailure;
+export interface ConversionReadCredential {
+  binding:{projectId:string;environment:"test";accountId:string;provider:"stripe";merchantRef:string};
+  purpose:"api";version:number;source:"environment"|"vault";status:"verified";verifiedAt:string;expiresAt:string;
+}
+export interface ConversionReadRequest {
+  projectId:string;environment:"test";accountId:string;merchantRef:string;reference:string;requestKey:string;
+  attemptId:string;remoteCustomerId:string;providerPlanId:string;amountMinor:string;currency:string;
+  route:Readonly<{method:"card";region:string;apiVersion:string}>;
+  dispatchCredentialVersion:number;
+}
+export interface SyntheticConversionReader {
+  readonly kind:"synthetic-trial-conversion-read-v1";
+  readonly noFutureDebits:true;
+  readonly credential:ConversionReadCredential;
+  readonly qualification:ConversionReadRequest["route"];
+  read(request:Readonly<ConversionReadRequest>,hint:Readonly<Record<string,string>>|undefined,budget:{deadline:number;signal:AbortSignal}):
+    Promise<ConversionReadProof|{kind:"pending"|"review"}>;
+}

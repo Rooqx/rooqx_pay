@@ -1,3 +1,5 @@
+import { conversionTerms,readConversion,applyConversionRead,type ConversionReadTerms,type ResolveConversionReader } from "./conversion";
+import { sql } from "kysely";
 import { randomInt } from "node:crypto";
 import { lockCheckout } from "../../domain/checkout/orders";
 import { lockAttemptPayments } from "../../domain/payments/records";
@@ -37,12 +39,13 @@ export interface PaymentReadTerms {
 export type ResolvePaymentReader = (terms: Readonly<PaymentReadTerms>, budget: {deadline:number;signal:AbortSignal}) =>
   Promise<Pick<ProviderAdapter,"scope"|"verifyPayment"> & {region:string;method:PaymentMethod;followUpMs?:number}>;
 
-async function termsFor(tx: InboxTx, target: ObservationTarget): Promise<PaymentReadTerms | undefined> {
+async function termsFor(tx: InboxTx, target: ObservationTarget): Promise<PaymentReadTerms | ConversionReadTerms | undefined> {
   const a = await tx.db.selectFrom("provider_transactions").selectAll()
     .where("project_id","=",target.projectId).where("environment","=",target.environment)
     .where("customer_id","=",target.customerId).where("order_id","=",target.orderId)
     .where("session_id","=",target.sessionId).where("id","=",target.attemptId).executeTakeFirst();
   if (!a) return;
+  if(a.conversion_trial_claim_id!=null) return conversionTerms(tx,target);
   const account = await tx.db.selectFrom("merchant_provider_accounts").select(["provider","merchant_ref","verified_at","disabled_at"])
     .where("project_id","=",target.projectId).where("environment","=",target.environment)
     .where("id","=",a.account_id).executeTakeFirst();
@@ -63,7 +66,7 @@ async function termsFor(tx: InboxTx, target: ObservationTarget): Promise<Payment
 /** Keep unknown work due without altering its financial projection. The first send time
  * anchors checkpoints; a review event contains only opaque local identity and no provider payload.
  */
-async function schedule(tx:InboxTx,terms:PaymentReadTerms,completion:Completion,policy:SettlementPolicy,localOnly=false,retryAfterMs=0) {
+async function schedule(tx:InboxTx,terms:PaymentReadTerms|ConversionReadTerms,completion:Completion,policy:SettlementPolicy,localOnly=false,retryAfterMs=0,action?:Reconciliation) {
   const {target}=terms;
   await lockCheckout(tx,target);
   const payments=await lockAttemptPayments(tx,target,target.attemptId);
@@ -85,6 +88,23 @@ async function schedule(tx:InboxTx,terms:PaymentReadTerms,completion:Completion,
     }
   }
   if(error==="verification_required") {
+    // A qualified partial capture already owns an assigned, charge-specific
+    // review. Do not create a second generic "unknown money" case for it.
+    // An independent malformed/contradictory read remains reviewable.
+    if(terms.mode==="conversion"&&(localOnly||action?.kind==="conversion")) {
+      let captured=tx.db.selectFrom("payment_events as e").innerJoin("payments as p","p.id","e.payment_id")
+        .innerJoin("adjustment_cases as c","c.id","e.case_id")
+        .select("e.id").where("e.project_id","=",target.projectId).where("e.environment","=",target.environment)
+        .where("e.customer_id","=",target.customerId).where("e.account_id","=",attempt.account_id).where("p.attempt_id","=",attempt.id)
+        .where("e.kind","=","conversion_capture_coverage").where("c.resolution","is",null).where("c.state","in",["open","review"]);
+      if(action?.kind==="conversion") {
+        const proof=JSON.stringify(action.graph), prior=sql`e.facts->'conversion'->'graph'`, observed=sql`${proof}::jsonb`;
+        captured=captured.where(sql<boolean>`(${prior})-'kind'-'invoice'=(${observed})-'kind'-'invoice'
+          AND (${prior}->'invoice')-'periodStart'-'periodEnd'=(${observed}->'invoice')-'periodStart'-'periodEnd'`);
+      }
+      const captureCase=await captured.executeTakeFirst();
+      if(captureCase) return false;
+    }
     // Unsupported, mismatched or aged reads need an assigned case without asserting
     // captured money. A provisional payment already exists for a claimed checkout.
     const provisional=payments.find(p=>p.capture_id===null && p.account_id===attempt.account_id) ??
@@ -123,10 +143,11 @@ type Hint = Parameters<ReadInbox>[0]["envelope"]["hints"][number];
 /** Compose the read-only adapter boundary with the existing financial coordinator.
  * Only server-authorized targets may enter observe(); notification IDs are lookup hints, never terms.
  */
-export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementPolicy, resolve: ResolvePaymentReader) {
+export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementPolicy, resolve: ResolvePaymentReader,resolveConversion?:ResolveConversionReader) {
   const policy = {...routing};
-  async function read(terms: PaymentReadTerms, budget: {deadline:number;signal:AbortSignal}, hint?: Hint): Promise<Reconciliation> {
+  async function read(terms: PaymentReadTerms|ConversionReadTerms, budget: {deadline:number;signal:AbortSignal}, hint?: Hint): Promise<Reconciliation> {
     if (budget.signal.aborted || Date.now() >= budget.deadline) return {kind:"retry"};
+    if(terms.mode==="conversion") return readConversion(db,terms,policy,budget,resolveConversion,hint);
     // Keep the known local binding even when credentials are no longer eligible.
     // Assign review for this item instead of aborting every other account's sweep.
     if(!terms.readable) return {kind:"review"};
@@ -166,22 +187,45 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
       {...base,kind:"capture",captureId:captureId!,capturedAt:new Date(verified.effectiveAt)} : {...base,kind:"failure"};
     return {kind:"payment",target,proof,expected,fact,policy};
   }
-  async function inboxTerms(input: Parameters<ReadInbox>[0]) {
-    const hint = input.envelope.hints[0];
-    if (!hint || hint.resource !== "payment") return;
-    const terms = await committed(db,async tx => {
-      const a = await tx.db.selectFrom("provider_transactions").select(["id","customer_id","order_id","session_id"])
+  // All known hints resolve under original account, never customer/plan metadata.
+  async function selectHint(input:Parameters<ReadInbox>[0]) {
+    const hint=input.envelope.hints[0];
+    if(!hint||!["payment","subscription"].includes(hint.resource)) return {kind:"none" as const};
+    return committed(db,async tx=>{
+      const rows=await tx.db.selectFrom("provider_transactions").selectAll()
         .where("project_id","=",input.scope.projectId).where("environment","=",input.scope.environment)
         .where("account_id","=",input.accountId).where(eb=>eb.or([
           eb("reference","=",hint.reference),
-          ...(hint.ids.session ? [eb("remote_session_id","=",hint.ids.session)] : []),
-          ...(hint.ids.intent ? [eb("remote_intent_id","=",hint.ids.intent)] : [])
+          ...(hint.ids.session?[eb("remote_session_id","=",hint.ids.session)]:[]),
+          ...(hint.ids.intent?[eb("remote_intent_id","=",hint.ids.intent)]:[]),
+          ...(hint.ids.subscription?[sql<boolean>`to_jsonb(provider_transactions)->>'conversion_remote_subscription_id' = ${hint.ids.subscription}`]:[]),
+          ...(hint.ids.invoice?[sql<boolean>`to_jsonb(provider_transactions)->>'conversion_first_invoice_id' = ${hint.ids.invoice}`]:[])
         ])).limit(2).execute();
-      if (a.length !== 1 || !a[0]!.session_id) return;
-      return termsFor(tx,{projectId:input.scope.projectId,environment:input.scope.environment,attemptId:a[0]!.id,
-        customerId:a[0]!.customer_id,orderId:a[0]!.order_id,sessionId:a[0]!.session_id});
+      if(rows.length>1) return rows.some(r=>r.conversion_trial_claim_id!=null)?{kind:"ambiguous" as const}:{kind:"none" as const};
+      const a=rows[0];
+      if(!a||!a.session_id) return {kind:"none" as const};
+      if(hint.resource==="subscription"&&a.conversion_trial_claim_id==null) return {kind:"none" as const};
+      if(a.conversion_trial_claim_id!=null&&hint.resource==="subscription"&&hint.ids.invoice&&
+        a.conversion_first_invoice_id&&hint.ids.invoice!==a.conversion_first_invoice_id&&
+        hint.ids.subscription===a.conversion_remote_subscription_id) {
+        // Only a proven winning bound subscription may enter genuine renewal lookup.
+        const winner=await tx.db.selectFrom("subscriptions").select("id").where("project_id","=",a.project_id)
+          .where("environment","=",a.environment).where("customer_id","=",a.customer_id).where("account_id","=",a.account_id)
+          .where("remote_id","=",hint.ids.subscription).executeTakeFirst();
+        if(winner) return {kind:"none" as const};
+        return {kind:"ambiguous" as const};
+      }
+      const terms=await termsFor(tx,{projectId:input.scope.projectId,environment:input.scope.environment,attemptId:a.id,customerId:a.customer_id,orderId:a.order_id,sessionId:a.session_id});
+      return terms?{kind:"found" as const,terms}:{kind:"none" as const};
     });
-    return terms;
+  }
+  async function inboxTerms(input:Parameters<ReadInbox>[0]) {
+    const selected=await selectHint(input);
+    return selected.kind==="found"?selected.terms:undefined;
+  }
+  async function conversionHint(input:Parameters<ReadInbox>[0]) {
+    const selected=await selectHint(input);
+    return selected.kind==="ambiguous"||(selected.kind==="found"&&selected.terms.mode==="conversion");
   }
   const readInbox: ReadInbox = async input => {
     const terms = await inboxTerms(input);
@@ -190,10 +234,11 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
   /** For payment inbox work, the same resource and account admission spans the read and inbox commit. */
   function coordinate(job?: RepairLease): NonNullable<InboxBatch["coordinate"]> {
     return async (input,finish) => {
-      const terms = await inboxTerms(input);
+      const selected=await selectHint(input);
+      const terms=selected.kind==="found"?selected.terms:undefined;
       if (!terms) {
         // Preserve unresolved orphans on the normal retry/review schedule, even without an attempt.
-        const work=(tx:InboxTx)=>finish(tx,{kind:input.envelope.hints[0]?.resource==="payment"?"retry":"review"});
+        const work=(tx:InboxTx)=>finish(tx,{kind:selected.kind==="ambiguous"?"review":input.envelope.hints[0]?.resource==="payment"?"retry":"review"});
         return job ? withFence(db,[job],work) : committed(db,work);
       }
       let completion: Completion|"stale" = "stale";
@@ -204,12 +249,12 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
         async(tx,result)=>{
           if(result.kind==="verified") completion=await finish(tx,result.value);
           else completion=await finish(tx,{kind:"retry"});
-          if(completion==="retry" || completion==="review") await schedule(tx,terms,completion,policy,false,result.kind==="rate_limited"?result.retryAfterMs:0);
+          if(completion==="retry" || completion==="review") await schedule(tx,terms,completion,policy,false,result.kind==="rate_limited"?result.retryAfterMs:0,result.kind==="verified"?result.value:undefined);
         });
       return result==="busy"?"busy":completion;
     };
   }
-  return {readInbox,coordinate,
+  return {readInbox,coordinate,conversionHint,
     /** Pull and cron use the same attempt lease, trusted read, and application transaction. */
     async observe(input: ObservationTarget, options:{deadline:number;reserveMs:number;signal?:AbortSignal;job?:RepairLease;reviewOnly?:boolean;statusOnly?:boolean}) {
       const target = {...input};
@@ -256,8 +301,9 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
           const action = result.value;
           if (action.kind === "payment") state.completion = await applyPaymentRead(tx,{project_id:target.projectId,environment:target.environment,
             account_id:terms.binding.accountId,id:generateUuidV7()},action);
+          else if(action.kind==="conversion") state.completion=await applyConversionRead(tx,{project_id:target.projectId,environment:target.environment,account_id:terms.binding.accountId},action);
           else state.completion=action.kind==="review"?"review":"retry";
-          if(state.completion==="review" || state.completion==="retry") await schedule(tx,terms,state.completion,policy);
+          if(state.completion==="review" || state.completion==="retry") await schedule(tx,terms,state.completion,policy,false,0,action);
         });
       return result==="busy"?(reviewed?"review":"busy"):state.completion==="processed"?"applied":state.completion;
     }};

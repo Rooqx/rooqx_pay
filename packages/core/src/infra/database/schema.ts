@@ -265,6 +265,17 @@ export interface ProviderTransactionsTable {
   sent_at: Timestamp | null;
   redirect_ciphertext: Buffer | null;
   redirect_expires_at: Timestamp | null;
+  // Nullable on all legacy attempts; v5 guards make conversion authority insert-only.
+  conversion_trial_claim_id: ColumnType<string | null, string | null | undefined, never>;
+  conversion_command_id: ColumnType<string | null, string | null | undefined, never>;
+  conversion_remote_customer_id: ColumnType<string | null, string | null | undefined, never>;
+  conversion_authorized_at: ColumnType<Date | null, Date | null | undefined, never>;
+  conversion_trial_end: ColumnType<Date | null, Date | null | undefined, never>;
+  conversion_policy: ColumnType<"bounded_preexpiry_v1" | null, "bounded_preexpiry_v1" | null | undefined, never>;
+  conversion_capture_by: ColumnType<Date | null, Date | null | undefined, never>;
+  conversion_activation_ceiling: ColumnType<Date | null, Date | null | undefined, never>;
+  conversion_remote_subscription_id: string | null;
+  conversion_first_invoice_id: string | null;
   state: "prepared" | "sending" | "usable" | "uncertain" | "review" | "succeeded" | "unpayable" | "superseded";
   generation: ColumnType<string, string | undefined, string>;
   lease_owner: string | null;

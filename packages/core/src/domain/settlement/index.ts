@@ -1,3 +1,5 @@
+import { sql } from "kysely";
+import type { ConversionCaptureProof,ConversionReadCredential } from "../../infra/providers/contract";
 import { rememberRoute, snapshotRoute } from "../payments/route";
 import { createHash } from "node:crypto";
 import { RooqxError } from "../../foundation/errors";
@@ -13,9 +15,10 @@ import { appendFact, lockAttemptPayments, preparePayment, captureIdentityConflic
 import { requireMatchingTerms } from "../subscriptions/billing";
 import { readPlanRevision, readSubscriberPlan } from "../subscriptions/plans";
 import type { BillingTarget } from "../subscriptions/billing";
-import { activateTrial, prepareTrialSettlement, trialCanActivate, trialSettlementIdentity,
+import { activateTrial, prepareTrialSettlement, prepareMarkedConversion, trialCanActivate, trialSettlementIdentity,
   type TrialConversionEvidence, type TrialSettlement } from "./trial";
 export type { TrialConversionEvidence } from "./trial";
+export { loadConversionAuthority,conversionCredentialCurrent,correlateConversionGraph,correlateConversionFailure,settleMarkedConversionFailure,conversionTimeEligible,conversionCaptureWindowOpen } from "./trial";
 import { activateRenewal, prepareRenewalSettlement, readRenewalAdoption, renewalCanActivate,
   renewalSettlementIdentity, RENEWAL_ADOPTION_PREFIX,
   type RenewalSettlement, type RenewalSettlementEvidence } from "./renewal";
@@ -87,7 +90,7 @@ function validateObservation(fact: VerifiedObservation, policy: SettlementPolicy
   assertUuidV7(fact.binding.accountId);
   assertUuidV7(fact.binding.projectId);
   assertPositivePrincipalMinor(fact.amountMinor);
-  if (!opaque(fact.factKey) || [REVIEW_FACT_PREFIX, TRIAL_ADOPTION_PREFIX, RENEWAL_ADOPTION_PREFIX].some(prefix => fact.factKey.startsWith(prefix)) || !opaque(fact.reference) || !opaque(fact.binding.merchantRef) ||
+  if (!opaque(fact.factKey) || [REVIEW_FACT_PREFIX, TRIAL_ADOPTION_PREFIX, RENEWAL_ADOPTION_PREFIX,"conversion-coverage:","conversion-coverage-final:","conversion-coverage-boundary:","conversion-coverage-conflict:"].some(prefix => fact.factKey.startsWith(prefix)) || !opaque(fact.reference) || !opaque(fact.binding.merchantRef) ||
       !opaque(policy.destination) || !opaque(policy.assignee) || typeof fact.currency !== "string" || !/^[A-Z]{3}$/.test(fact.currency) ||
       typeof fact.generation !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(fact.generation) ||
       !["lookup", "webhook", "reconciliation", "review"].includes(fact.source) ||
@@ -203,6 +206,110 @@ export async function settleTrialConversion(tx: CheckoutTx, target: BillingTarge
     caseIds: settlement.caseId ? [settlement.caseId] : []}};
 }
 
+/** An unresolved capture can outlive another confirmed charge on the same
+ * dispatch. Keep its original read-only candidate due; never re-open a send. */
+async function projectMarkedCoverageAttempt(tx:CheckoutTx,target:ObservationTarget,terminal:boolean) {
+  const attempt=await tx.db.selectFrom("provider_transactions").selectAll().where("id","=",target.attemptId).executeTakeFirstOrThrow();
+  const pending=await tx.db.selectFrom("payment_events as e").innerJoin("payments as p","p.id","e.payment_id")
+    .innerJoin("adjustment_cases as c","c.id","e.case_id").select("e.id")
+    .where("e.project_id","=",target.projectId).where("e.environment","=",target.environment)
+    .where("e.customer_id","=",target.customerId).where("e.account_id","=",attempt.account_id).where("p.attempt_id","=",attempt.id)
+    .where("e.kind","=","conversion_capture_coverage").where("c.state","in",["open","review"]).where("c.resolution","is",null)
+    .where(sql<boolean>`e.facts->>'reason'='conversion_coverage_pending' AND NOT EXISTS (
+      SELECT 1 FROM payment_events f WHERE f.project_id=e.project_id AND f.environment=e.environment AND f.account_id=e.account_id
+        AND f.payment_id=e.payment_id AND f.fact_key IN (replace(e.fact_key,'conversion-coverage:','conversion-capture:'),
+          replace(e.fact_key,'conversion-coverage:','conversion-coverage-final:')))`).executeTakeFirst();
+  if(pending) {
+    const replacement=await tx.db.selectFrom("provider_transactions").select("id").where("project_id","=",target.projectId)
+      .where("environment","=",target.environment).where("order_id","=",target.orderId).where("session_id","is not",null)
+      .where("id","!=",attempt.id).where("state","in",["prepared","sending","usable","uncertain","review"]).executeTakeFirst();
+    await tx.db.updateTable("provider_transactions").set({state:replacement||attempt.state==="superseded"?"superseded":"review",
+      lease_owner:null,lease_until:null,next_reconcile_at:await tx.readClockTimestamp(),redirect_ciphertext:null,redirect_expires_at:null})
+      .where("id","=",attempt.id).execute();
+  } else if(terminal) {
+    await tx.db.updateTable("provider_transactions").set({state:"succeeded",lease_owner:null,lease_until:null,
+      next_reconcile_at:null,redirect_ciphertext:null,redirect_expires_at:null}).where("id","=",attempt.id).execute();
+  }
+}
+
+/** Only an authenticated marked first-collection graph may enter the shared capture writer. */
+export async function settleMarkedConversion(tx:CheckoutTx,target:ObservationTarget,graph:ConversionCaptureProof,
+  credential:ConversionReadCredential,generation:string,policy:SettlementPolicy) {
+  const prepared=await prepareMarkedConversion(tx,target,graph,credential,generation);
+  if(prepared.kind==="coverage-final") {
+    const {graph,a,finalKey,caseId,paymentId,decisionAt,capture,acceptedCoverage}=prepared;
+    const payments=await lockAttemptPayments(tx,target,a.id);
+    const payment=payments.find(p=>p.id===paymentId&&p.capture_id===graph.charge.id);
+    if(!payment||!caseId||payment.status!=="succeeded") invalid();
+    const result:SettlementResult={disposition:"surplus",paymentId:payment.id,receiptId:null,caseId};
+    await appendFact(tx,payment,{key:finalKey,kind:"conversion_capture_coverage_final",source:"lookup",
+      at:await tx.readClockTimestamp(),correlationId:capture.correlationId,caseId,
+      facts:{reason:"conversion_coverage_ineligible",result,decisionAt,acceptedCoverage,conversion:{graph,attemptId:a.id}}});
+    await projectMarkedCoverageAttempt(tx,target,true);
+    return {kind:"settled" as const,result};
+  }
+  if(prepared.kind==="coverage") {
+    const {a,capture,graph,partialKey,canComplete,amountMatches,invalidCoverage,decisionAt}=prepared;
+    validateObservation(capture,policy);
+    const payments=await lockAttemptPayments(tx,target,a.id);
+    const amount=encodePgInt8(capture.amountMinor);
+    // An independently attributable charge is never lost behind missing coverage.
+    // Reuse only the original matching unbound row; a different actual charge
+    // must get its own immutable financial identity.
+    if(payments.some(p=>p.capture_id===capture.captureId)) invalid();
+    const payment=payments.find(p=>p.capture_id===null&&p.status!=="quarantined"&&p.amount_minor===amount&&p.currency===capture.currency)
+      ??await preparePayment(tx,target,a,amount,capture.currency);
+    await tx.db.updateTable("payments").set({status:amountMatches?"succeeded":"quarantined",
+      capture_id:capture.captureId,captured_at:sql<Date>`${graph.charge.capturedAt}::timestamptz`}).where("id","=",payment.id).execute();
+    const aliases=newRemoteBindings(a,capture);
+    if(Object.keys(aliases).length) await tx.db.updateTable("provider_transactions").set(aliases).where("id","=",a.id).execute();
+    const now=await tx.readClockTimestamp();
+    // Keep unresolved coverage discoverable on the same read-only attempt;
+    // the existing slot/terminal-state guard protects competing checkout work.
+    if(!amountMatches||invalidCoverage) await monitorMismatch(tx,a,now);
+    const kind=amountMatches&&!invalidCoverage?"surplus_payment":"observation_mismatch";
+    const reason=canComplete?"conversion_coverage_pending":!amountMatches?"observation_mismatch":invalidCoverage?"conversion_coverage_invalid":"conversion_coverage_ineligible";
+    const review=await openCase(tx,target,payment,kind,policy,now);
+    const result:SettlementResult={disposition:canComplete||!amountMatches||invalidCoverage?"quarantined":"surplus",paymentId:payment.id,receiptId:null,caseId:review.id};
+    await appendFact(tx,payment,{key:partialKey,kind:"conversion_capture_coverage",source:"lookup",at:now,
+      correlationId:capture.correlationId,caseId:review.id,facts:{reason,result,decisionAt,
+        conversion:{graph,attemptId:a.id,claimId:a.conversion_trial_claim_id,policy:a.conversion_policy},
+        capture:{captureId:capture.captureId,capturedAt:graph.charge.capturedAt}}});
+    if(review.created) await enqueue(tx,target,policy,now,"case:"+review.id,result,{version:1,kind:"onPaymentQuarantined",reason,
+      deadline:review.deadline.toISOString(),receiptId:null,caseId:review.id,paymentId:payment.id,projectId:target.projectId,
+      environment:target.environment,customerId:target.customerId,orderId:target.orderId,revisionId:a.revision_id,
+      termsHash:a.request_hash,amountMinor:amount,currency:capture.currency,disposition:result.disposition});
+    await projectMarkedCoverageAttempt(tx,target,amountMatches&&!invalidCoverage&&!canComplete);
+    return {kind:"settled" as const,result};
+  }
+  if(prepared.kind!=="ready") return prepared;
+  const result=await settleBoundObservation(tx,target,prepared.capture,policy,prepared.conversion);
+  if(prepared.conversion.marked?.eligible&&result.disposition!=="fulfilled") invalid();
+  if(result.disposition==="fulfilled") {
+    const others=await tx.db.selectFrom("payment_events as e").innerJoin("payments as p","p.id","e.payment_id")
+      .select(["e.fact_key","e.case_id","p.id as paymentId"]).where("e.project_id","=",target.projectId)
+      .where("e.environment","=",target.environment).where("e.customer_id","=",target.customerId)
+      .where("p.attempt_id","=",target.attemptId).where("p.id","!=",result.paymentId)
+      .where("e.kind","=","conversion_capture_coverage").where(sql<boolean>`e.facts->>'reason'='conversion_coverage_pending'`).execute();
+    const payments=await lockAttemptPayments(tx,target,target.attemptId);
+    for(const entry of others) {
+      const payment=payments.find(p=>p.id===entry.paymentId);
+      if(!payment||!entry.case_id) invalid();
+      const suffix=entry.fact_key.slice("conversion-coverage:".length);
+      const finalKey="conversion-coverage-final:"+suffix;
+      const existing=await tx.db.selectFrom("payment_events").select("id").where("project_id","=",target.projectId)
+        .where("environment","=",target.environment).where("account_id","=",payment.account_id)
+        .where("fact_key","in",[finalKey,"conversion-capture:"+suffix]).executeTakeFirst();
+      if(!existing) await appendFact(tx,payment,{key:finalKey,kind:"conversion_capture_coverage_final",source:"lookup",
+        at:await tx.readClockTimestamp(),caseId:entry.case_id,correlationId:prepared.capture.correlationId,
+        facts:{reason:"competing_conversion_won",winnerPaymentId:result.paymentId,
+          result:{disposition:"surplus",paymentId:payment.id,receiptId:null,caseId:entry.case_id}}});
+    }
+  }
+  await projectMarkedCoverageAttempt(tx,target,prepared.conversion.marked?.pendingPayment===true&&result.disposition!=="quarantined");
+  return {kind:"settled" as const,result};
+}
+
 /**
  * Settle a verified subscription renewal in one transaction. Reuses canonical payment facts,
  * receipts, locks and surplus review; advances paid coverage forward only on eligible captures.
@@ -282,6 +389,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     query.where("session_id", "is", null).where("occurrence_id", "=", target.occurrenceId);
   const attempt = await query.forUpdate().executeTakeFirst();
   if (!attempt || attempt.revision_id !== revision.id || payments.length === 0) invalid();
+  if(attempt.conversion_trial_claim_id != null && !conversion?.marked) invalid();
   if ("bill" in context) {
     const {bill} = context;
     if (attempt.account_id !== bill.account_id || attempt.plan_key !== bill.plan_key ||
@@ -309,7 +417,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   const captureConflict = !foreign && await captureIdentityConflict(tx, attempt, fact.factKey,
     fact.kind === "capture" ? fact.captureId : undefined);
   const now = await tx.readClockTimestamp();
-  const capture = fact.kind === "capture" ? {captureId: fact.captureId, capturedAt: fact.capturedAt.toISOString(), ...(fact.route ? {route:fact.route} : {})} : null;
+  const capture = fact.kind === "capture" ? {captureId: fact.captureId, capturedAt: conversion?.marked?.graph.charge.capturedAt??fact.capturedAt.toISOString(), ...(fact.route ? {route:fact.route} : {})} : null;
   // A fact identity is independent of webhook delivery, worker generation and correlation ID.
   const digest = createHash("sha256").update(JSON.stringify({observed, kind: fact.kind, capture})).digest("hex");
   // Only correctly attributed money can claim the ordinary fact and capture identity.
@@ -347,9 +455,9 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     else payment = await preparePayment(tx, target, attempt, observed.amountMinor, fact.currency);
   }
   if (!payment) invalid();
-  let adoptedCaseId: string | undefined;
+  let adoptedCaseId: string | undefined=conversion?.marked?.eligible?conversion.marked.pendingCaseId:undefined;
   const adopting = conversion ?? renewal;
-  if (adopting && fact.kind === "capture" && !reviewReason && mismatches.length === 0 &&
+  if (adopting && !conversion?.marked && fact.kind === "capture" && !reviewReason && mismatches.length === 0 &&
       payment.status === "succeeded" && payment.amount_minor === observed.amountMinor &&
       payment.currency === fact.currency && payment.captured_at?.getTime() === fact.capturedAt.getTime()) {
     const alreadyAdopted = conversion
@@ -392,7 +500,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     if (payment.status !== "succeeded") {
       await tx.db.updateTable("payments").set({status: "quarantined",
         ...(fact.kind === "capture" && payment.capture_id === null ?
-          {capture_id: fact.captureId, captured_at: fact.capturedAt} : {})}).where("id", "=", payment.id).execute();
+          {capture_id: fact.captureId, captured_at: conversion?.marked?sql<Date>`${conversion.marked.graph.charge.capturedAt}::timestamptz`:fact.capturedAt} : {})}).where("id", "=", payment.id).execute();
       await monitorMismatch(tx, attempt, now);
     }
     result.disposition = "quarantined";
@@ -420,6 +528,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     result.receiptId = receipt?.id ?? null;
     result.caseId = surplus?.id ?? null;
     result.disposition = receipt ? "fulfilled" : surplus ? "surplus" : "ignored";
+    if(conversion?.marked&&surplus&&!receipt) reason="trial_conversion_ineligible";
   } else {
     if (adoptedCaseId) {
       kind = renewal ? "renewal_capture_adopted" : "trial_capture_adopted";
@@ -427,7 +536,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
       if (Object.keys(bindings).length) await tx.db.updateTable("provider_transactions").set(bindings).where("id", "=", attempt.id).execute();
     } else {
       if (fact.route) await rememberRoute(tx,payment,fact.binding,fact.route,now,"settlement");
-      await tx.db.updateTable("payments").set({status: "succeeded", capture_id: fact.captureId, captured_at: fact.capturedAt})
+      await tx.db.updateTable("payments").set({status: "succeeded", capture_id: fact.captureId, captured_at: conversion?.marked?sql<Date>`${conversion.marked.graph.charge.capturedAt}::timestamptz`:fact.capturedAt})
         .where("id", "=", payment.id).execute();
       await tx.db.updateTable("provider_transactions").set({...newRemoteBindings(attempt, fact), state: "succeeded", lease_owner: null, lease_until: null,
         next_reconcile_at: null, redirect_ciphertext: null, redirect_expires_at: null}).where("id", "=", attempt.id).execute();
@@ -438,7 +547,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
     // Only explicit conversion or renewal paths can advance paid coverage. An already selected
     // slot, cancelled subscription or ineligible period leaves the capture in a surplus case.
     const subscriptionReason = conversion
-      ? (!conversion.bindingMatches || !trialCanActivate(conversion.subscription, conversion.bill, fact.capturedAt, now)
+      ? (!conversion.bindingMatches || !(conversion.marked?.eligible ?? trialCanActivate(conversion.subscription, conversion.bill, fact.capturedAt, now))
           ? "trial_conversion_ineligible" : null)
       : renewal
       ? (!renewal.bindingMatches || !renewalCanActivate(renewal.subscription, renewal.bill, fact.capturedAt, now)
@@ -491,7 +600,7 @@ async function settleBoundObservation(tx: CheckoutTx, target: ObservationTarget 
   }
 
   const auditCaseId = adoptedCaseId ?? result.caseId;
-  await appendFact(tx, payment, {key: adoptedCaseId ? (renewal ? RENEWAL_ADOPTION_PREFIX : TRIAL_ADOPTION_PREFIX) + payment.id : factKey, kind, source: fact.source, at: now,
+  await appendFact(tx, payment, {key: adoptedCaseId && !conversion?.marked ? (renewal ? RENEWAL_ADOPTION_PREFIX : TRIAL_ADOPTION_PREFIX) + payment.id : factKey, kind, source: fact.source, at: now,
     correlationId: fact.correlationId, ...(auditCaseId ? {caseId: auditCaseId} : {}),
     facts: {digest, expected, observed, capture, ...(conversion ? {conversion: trialSettlementIdentity(conversion)} : {}),
       ...(renewal ? {renewal: renewalSettlementIdentity(renewal)} : {}), providerFactKey: fact.factKey, previousStatus, generation: fact.generation, mismatches, reason, result}});

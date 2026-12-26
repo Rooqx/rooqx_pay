@@ -1,3 +1,4 @@
+import { sql } from "kysely";
 import { originalRoute, sameRoute, rememberRoute, snapshotRoute, type PaymentRoute } from "../payments/route";
 import { RooqxError } from "../../foundation/errors";
 import { generateReference } from "../../foundation/reference";
@@ -40,6 +41,14 @@ export async function claimCheckout(tx: CheckoutTx, request: StartCheckout): Pro
   const route = request.route && snapshotRoute(request.route);
   const input = {...snapshotSessionScope(request), binding: {...request.binding}, credentialVersion: request.credentialVersion};
   const {order, session, revision} = await lockCheckout(tx, input);
+  // Ordinary checkout is not conversion authorization, including saved redirect reuse.
+  if (revision.mode === "subscription") throw new RooqxError("UNSUPPORTED_CAPABILITY");
+  // JSON row introspection also works on installations through v4. Do not start
+  // a replacement ordinary checkout against a marked order, even after retirement.
+  const marked = await scopedAttempts(tx,input)
+    .where(sql<boolean>`to_jsonb(provider_transactions)->>'conversion_trial_claim_id' IS NOT NULL`)
+    .clearSelect().select("id").executeTakeFirst();
+  if (marked) throw new RooqxError("UNSUPPORTED_CAPABILITY");
   let attempt = await scopedAttempts(tx, input).where("session_id", "is not", null)
     .where("state", "in", OPEN).executeTakeFirst();
   if (attempt) {
@@ -75,7 +84,6 @@ export async function claimCheckout(tx: CheckoutTx, request: StartCheckout): Pro
     return {kind: "pending", attemptId: attempt.id};
   }
   if (attempt && attempt.session_id !== session.id) return {kind: "pending", attemptId: attempt.id};
-  if (revision.mode === "subscription") throw new RooqxError("UNSUPPORTED_CAPABILITY");
   const binding = input.binding;
   assertUuidV7(binding.accountId);
   if (binding.projectId !== input.projectId || binding.environment !== input.environment ||
@@ -131,6 +139,7 @@ async function lockResponseContext(tx: CheckoutTx, scope: SessionScope & {attemp
     .where("session_id", "=", scope.sessionId).forUpdate().executeTakeFirst();
   const payment = payments.find(p => p.capture_id === null) ?? payments[0];
   if (!attempt || !payment) invalid();
+  if (attempt.conversion_trial_claim_id != null) throw new RooqxError("UNSUPPORTED_CAPABILITY");
   return {...context, attempt, payment};
 }
 

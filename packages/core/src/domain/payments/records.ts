@@ -49,6 +49,15 @@ type RemoteIdentities = {
  * Other attempts are read, never locked.
  */
 export async function remoteIdentityConflict(tx: CheckoutTx, attempt: Attempt, ids: RemoteIdentities): Promise<boolean> {
+  if(attempt.occurrence_id!==null) {
+    const event=await tx.db.selectFrom("billing_occurrences as b").innerJoin("subscription_events as e",j=>j
+      .onRef("e.project_id","=","b.project_id").onRef("e.environment","=","b.environment").onRef("e.subscription_id","=","b.subscription_id"))
+      .select(sql<string>`e.facts->>'remoteItemId'`.as("item")).where("b.id","=",attempt.occurrence_id)
+      .where("b.project_id","=",attempt.project_id).where("b.environment","=",attempt.environment)
+      .where("b.customer_id","=",attempt.customer_id).where("b.account_id","=",attempt.account_id)
+      .where("e.kind","=","trial_converted").where(sql<boolean>`e.facts->>'policy'='bounded_preexpiry_v1'`).executeTakeFirst();
+    if(event&&event.item!==ids.remoteItemId) return true;
+  }
   const pairs = [
     ["remote_session_id", ids.remoteSessionId],
     ["remote_intent_id", ids.remoteIntentId],
@@ -67,24 +76,35 @@ export async function remoteIdentityConflict(tx: CheckoutTx, attempt: Attempt, i
       .where("account_id", "=", attempt.account_id).where(column, "=", value)
       .where("id", "!=", attempt.id).execute();
     if (others.length === 0) continue;
-    // A recurring subscription item (e.g. Stripe si_...) repeats across renewals and retry attempts
-    // of the same subscription. Reject sharing across checkout sessions, customers, or subscriptions.
-    if (column !== "remote_item_id" || attempt.occurrence_id === null) return true;
-    const ownOcc = await tx.db.selectFrom("billing_occurrences").select("subscription_id")
-      .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
-      .where("customer_id", "=", attempt.customer_id).where("account_id", "=", attempt.account_id)
-      .where("id", "=", attempt.occurrence_id).executeTakeFirst();
-    if (!ownOcc) return true;
-    for (const other of others) {
-      if (other.customer_id !== attempt.customer_id || other.occurrence_id === null) return true;
-      const otherOcc = await tx.db.selectFrom("billing_occurrences").select("subscription_id")
-        .where("project_id", "=", attempt.project_id).where("environment", "=", attempt.environment)
-        .where("customer_id", "=", other.customer_id).where("account_id", "=", attempt.account_id)
-        .where("id", "=", other.occurrence_id).executeTakeFirst();
-      if (!otherOcc || otherOcc.subscription_id !== ownOcc.subscription_id) return true;
+    // A recurring item can only be shared by occurrences of the same subscription,
+    // or its original checkout-only marked WINNER, proven by event + receipt.
+    if(column!=="remote_item_id") return true;
+    const own=await itemSubscription(tx,attempt,attempt.id,attempt.occurrence_id,value);
+    if(!own) return true;
+    for(const other of others) {
+      if(other.customer_id!==attempt.customer_id ||
+        await itemSubscription(tx,attempt,other.id,other.occurrence_id,value)!==own) return true;
     }
   }
   return false;
+}
+
+/** A checkout-only marked loser has no receipt-backed recurring item authority. */
+async function itemSubscription(tx:CheckoutTx,a:Attempt,attemptId:string,occurrenceId:string|null,item:string) {
+  if(occurrenceId) {
+    const bill=await tx.db.selectFrom("billing_occurrences").select("subscription_id").where("project_id","=",a.project_id)
+      .where("environment","=",a.environment).where("customer_id","=",a.customer_id).where("account_id","=",a.account_id)
+      .where("id","=",occurrenceId).executeTakeFirst();
+    return bill?.subscription_id;
+  }
+  const winner=await tx.db.selectFrom("subscription_events as e")
+    .innerJoin("purchase_receipts as r",j=>j.onRef("r.project_id","=","e.project_id").onRef("r.environment","=","e.environment")
+      .on(sql<boolean>`r.id::text=e.facts->>'receiptId'`))
+    .innerJoin("payments as p","p.id","r.payment_id")
+    .select("e.subscription_id").where("e.project_id","=",a.project_id).where("e.environment","=",a.environment)
+    .where("e.customer_id","=",a.customer_id).where("p.account_id","=",a.account_id).where("p.attempt_id","=",attemptId)
+    .where("e.kind","=","trial_converted").where(sql<boolean>`e.facts->>'attemptId'=${attemptId} AND e.facts->>'remoteItemId'=${item}`).executeTakeFirst();
+  return winner?.subscription_id;
 }
 
 /** Returns only previously unbound object IDs after a successful scoped conflict check. */
