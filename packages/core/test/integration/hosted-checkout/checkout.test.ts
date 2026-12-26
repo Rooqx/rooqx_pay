@@ -484,6 +484,142 @@ test("redirect that expires while the host releases its approval fence is never 
   }finally{transport=normal;await delayed.close();}
 });
 
+type ReleasePhase="send"|"first redirect"|"saved redirect";
+const cancellationPhase=(phase:ReleasePhase)=>phase==="first redirect"?3:2;
+
+/** Cancel on the independent core connection only after the host's locked
+ * callback has committed and before its async wrapper returns. Assert the
+ * actual injection after each call so a moved/omitted callback cannot make
+ * a negative test pass without exercising the review's race. */
+async function cancelAtRelease(v:CheckoutInput,phase:ReleasePhase,baseline:number) {
+  let reads=0,committed=false,sessionId:string|undefined,observedState:string|undefined,observedSends:number|undefined;
+  const sdk=createPay({...config,checkoutStart:{...config.checkoutStart!,withApproval:async(lookup,use)=>{
+    const call=++reads;
+    await withApproval(lookup,use);
+    if(lookup.orderReference!==v.order.reference||call!==cancellationPhase(phase))return;
+    sessionId=lookup.sessionId;
+    observedState=(await state(lookup.sessionId))?.state;observedSends=sendCount-baseline;
+    const result=await query(`UPDATE ${schema}.orders SET cancelled_at=clock_timestamp()
+      WHERE project_id=$1 AND environment='test' AND customer_id=$2 AND external_ref=$3 RETURNING id`,[scope.projectId,customerId,v.order.reference]);
+    const checked=await host.query("SELECT reference FROM host_orders WHERE reference=$1",[v.order.reference]);
+    const cancellation=await query(`SELECT cancelled_at FROM ${schema}.orders WHERE id=$1`,[result.rows[0]?.id]);
+    committed=result.rowCount===1&&checked.rowCount===1&&cancellation.rows[0]?.cancelled_at instanceof Date;
+  }}});
+  return {sdk,verify:async()=>{
+    expect(committed).toBe(true);expect(reads).toBe(cancellationPhase(phase));
+    expect(observedState).toBe(phase==="send"?"sending":"usable");
+    expect(observedSends).toBe(phase==="send"?0:1);
+    expect(sessionId).toBeDefined();expect(await count(sessionId!)).toBe(1);
+    expect(sendCount-baseline).toBe(phase==="send"?0:1);
+    const a=await state(sessionId!);
+    expect((await query(`SELECT count(*)::int n FROM ${schema}.purchase_receipts WHERE order_id=$1`,[a.order_id])).rows[0].n).toBe(0);
+    return sessionId!;
+  }};
+}
+
+for(const presentation of ["hosted_page","custom"] as const) for(const phase of ["send","first redirect","saved redirect"] as const) {
+  test(`C01 cancellation committed at ${phase} host release denies ${presentation} handoff and retry`,async()=>{
+    const {v,created}=await create(input(presentation)),proof=await proofFrom(created.checkoutUrl),baseline=sendCount;
+    if(phase==="saved redirect")expect((await post(created.checkoutUrl,proof)).status).toBe(303);
+    const gate=await cancelAtRelease(v,phase,baseline);
+    try {
+      const result=await post(created.checkoutUrl,proof,gate.sdk);
+      expect(result.headers.get("location")).toBeNull();expect(result.status).toBe(200);
+      expect(await gate.verify()).toBe(created.sessionId);
+      expect(await (await get(created.checkoutUrl)).text()).toContain("cancelled");
+      const restarted=createPay(config);
+      try {
+        const retry=await post(created.checkoutUrl,proof,restarted);
+        expect(retry.headers.get("location")).toBeNull();
+        expect(await count(created.sessionId)).toBe(1);
+        expect(sendCount-baseline).toBe(phase==="send"?0:1);
+      }finally{await restarted.close();}
+    }finally{await gate.sdk.close();}
+  });
+}
+
+for(const phase of ["send","first redirect","saved redirect"] as const) {
+  test(`C01 cancellation committed at ${phase} host release denies trusted direct redirect and retry`,async()=>{
+    const v=input("redirect"),baseline=sendCount;
+    await persistQuote(host,principal(),"host",customerId,v,registration());
+    if(phase==="saved redirect") {
+      const initial=await pay.checkout.create(v);expect(initial.start?.state).toBe("redirect");
+    }
+    const gate=await cancelAtRelease(v,phase,baseline);
+    try {
+      const result=await gate.sdk.checkout.create(v);
+      expect(result.start).toEqual({state:"pending"});
+      expect(result.checkoutUrl.startsWith(origin+"/api/pay/checkout/")).toBe(true);
+      expect(await gate.verify()).toBe(result.sessionId);
+      expect(await (await get(result.checkoutUrl)).text()).toContain("cancelled");
+      const restarted=createPay(config);
+      try {
+        await expect(restarted.checkout.create(v)).rejects.toBeDefined();
+        expect(await count(result.sessionId)).toBe(1);
+        expect(sendCount-baseline).toBe(phase==="send"?0:1);
+      }finally{await restarted.close();}
+    }finally{await gate.sdk.close();}
+  });
+}
+
+test("C01 ordinary credits with no basket still renders, starts and reuses one result",async()=>{
+  const v:CheckoutInput={customerId,mode:"credits",order:{reference:id(),revision:1},amountMinor:101,currency:"USD",
+    creditAmount:25,presentation:"hosted_page",idempotencyKey:id(),successUrl:origin+"/ok",cancelUrl:origin+"/cancel"};
+  const {created}=await create(v),b=sendCount;
+  expect(await (await get(created.checkoutUrl)).text()).toContain("Credits: 25");
+  const proof=await proofFrom(created.checkoutUrl);
+  const initial=await post(created.checkoutUrl,proof);expect(initial.status).toBe(303);
+  const replay=await post(created.checkoutUrl,proof);
+  expect(replay.headers.get("location")).toBe(initial.headers.get("location"));
+  expect(sendCount-b).toBe(1);expect(await count(created.sessionId)).toBe(1);
+});
+
+test("C01 final core dispatch check fences post-release token revocation and stale generation",async()=>{
+  for(const fault of ["token","generation"] as const){
+    const {created}=await create(),proof=await proofFrom(created.checkoutUrl),b=sendCount;
+    let reads=0,applied=false;
+    const delayed=createPay({...config,checkoutStart:{...config.checkoutStart!,withApproval:async(lookup,use)=>{
+      const call=++reads;await withApproval(lookup,use);
+      if(call===2){
+        const result=fault==="token"?
+          await query(`UPDATE ${schema}.checkout_tokens SET revoked_at=clock_timestamp() WHERE session_id=$1`,[created.sessionId]):
+          await query(`UPDATE ${schema}.provider_transactions SET generation=generation+1 WHERE session_id=$1`,[created.sessionId]);
+        applied=result.rowCount===1;
+      }
+    }}});
+    try{
+      const result=await post(created.checkoutUrl,proof,delayed);
+      expect(applied).toBe(true);expect(reads).toBe(2);
+      expect(result.headers.get("location")).toBeNull();expect(sendCount-b).toBe(0);
+      expect(await count(created.sessionId)).toBe(1);
+      expect((await post(created.checkoutUrl,proof)).headers.get("location")).toBeNull();expect(sendCount-b).toBe(0);
+    }finally{await delayed.close();}
+  }
+});
+
+test("C01 final core redirect check fences credential revocation after saved-result approval release",async()=>{
+  const {created}=await create(),proof=await proofFrom(created.checkoutUrl),b=sendCount;
+  expect((await post(created.checkoutUrl,proof)).status).toBe(303);
+  let reads=0,applied=false;
+  const delayed=createPay({...config,checkoutStart:{...config.checkoutStart!,withApproval:async(lookup,use)=>{
+    const call=++reads;await withApproval(lookup,use);
+    if(call===2){
+      const result=await h.client.query(`UPDATE ${schema}.credential_versions SET revoked_at=clock_timestamp()
+        WHERE account_id=$1 AND purpose='api' AND version=1`,[accountId]);
+      applied=result.rowCount===1;
+    }
+  }}});
+  try{
+    const result=await post(created.checkoutUrl,proof,delayed);
+    expect(applied).toBe(true);expect(reads).toBe(2);
+    expect(result.headers.get("location")).toBeNull();expect(sendCount-b).toBe(1);
+    expect(await count(created.sessionId)).toBe(1);
+  }finally{
+    await delayed.close();
+    await h.client.query(`UPDATE ${schema}.credential_versions SET revoked_at=NULL WHERE account_id=$1 AND purpose='api' AND version=1`,[accountId]);
+  }
+});
+
 test("T29 synthetic personal, card, bank, proof, credential and redirect markers stay out of core sinks",async()=>{
   const {created}=await create(),p=await proofFrom(created.checkoutUrl);
   const token=created.checkoutUrl.split("/").at(-1)!;

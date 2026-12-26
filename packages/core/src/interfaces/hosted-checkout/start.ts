@@ -204,27 +204,34 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
       kind==="browser"&&(!proof||!checkProof(signing,digest,c.target.sessionId,epochKey,proof,now.getTime(),cutoff(c)))) return denied();
     return now;
   }
+  type ApprovalWork<T>=(t:CheckoutTx,c:Loaded,approved:Awaited<ReturnType<typeof validate>>)=>Promise<T>;
+  // Re-read the scoped core state under its existing canonical locks. This
+  // performs no host or provider I/O and never obtains a new send claim.
+  async function checked<T>(stage:Stage,presentation:"browser"|"redirect",proof:string|undefined,
+      approval:Approval,work:ApprovalWork<T>):Promise<T> {
+    return tx(async t=>{
+      const c=await load(t,stage.digest);
+      if(!isDeepStrictEqual(c.target,stage.scope)) return denied();
+      const terms=await validate(t,c,approval,presentation,proof,stage.digest);
+      return work(t,c,terms);
+    });
+  }
   // The host surrounds the callback with its persisted approval/reservation lock.
-  // No provider work occurs in this callback. Capture the result here, not from
-  // a host-supplied return value; a failed/duplicated host callback never sends.
+  // Capture a detached approval and result inside use(), never the wrapper's
+  // return value. A failed, duplicated or unawaited callback cannot send.
   async function approved<T>(stage:Stage,presentation:"browser"|"redirect",proof:string|undefined,
-      work:(t:CheckoutTx,c:Loaded,approved:Awaited<ReturnType<typeof validate>>)=>Promise<T>):Promise<T> {
-    let count=0,result:T|undefined,finished=false,active=true;
+      work:ApprovalWork<T>):Promise<{approval:Approval;result:T}> {
+    let count=0,accepted:{approval:Approval;result:T}|undefined,active=true;
     try {
       await binding.withApproval(Object.freeze({...stage.lookup}),async raw=>{
         if(!active||++count!==1||!raw) return denied();
-        const a=parse(approvedSchema,raw);
-        result=await tx(async t=>{
-          const c=await load(t,stage.digest);
-          if(!isDeepStrictEqual(c.target,stage.scope)) return denied();
-          const terms=await validate(t,c,a,presentation,proof,stage.digest);
-          return work(t,c,terms);
-        });
-        finished=true;
+        const approval=parse(approvedSchema,raw);
+        const result=await checked(stage,presentation,proof,approval,work);
+        accepted={approval,result};
       });
     } finally {active=false;}
-    if(count!==1||!finished||result===undefined) return denied();
-    return result;
+    if(count!==1||!accepted||accepted.result===undefined) return denied();
+    return accepted;
   }
   const attemptById=(t:CheckoutTx,c:Loaded,id:string)=>t.db.selectFrom("provider_transactions").selectAll()
     .where(eb=>eb.and(lockScope(c.target))).where("order_id","=",c.target.orderId)
@@ -239,8 +246,7 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
   }
   async function usable(stage:Stage,presentation:"browser"|"redirect",proof:string|undefined,id:string,cancellation:AbortSignal):Promise<CheckoutStartResult> {
     try {
-      const started=process.hrtime.bigint();
-      const ready=await approved(stage,presentation,proof,async(t,c,terms)=>{
+      const readUsable:ApprovalWork<{url:string;deadline:Date;now:number}|null>=async(t,c,terms)=>{
         // Preserve the domain lock order before inspecting a reusable result.
         if(!(await lockAttemptPayments(t,c.target,id)).length) return null;
         const a=await attemptById(t,c,id).forUpdate().executeTakeFirst();
@@ -249,9 +255,17 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
         const deadline=admissionDeadline(new Date(Math.min(a.redirect_expires_at!.getTime(),terms.deadline.getTime())),presentation,proof);
         const now=await fresh(t,c,presentation,proof,stage.digest,deadline);
         return {url,deadline,now:now.getTime()};
-      });
-      // Host-fence release and COMMIT can take longer than the URL lifetime.
-      // Subtract the whole elapsed monotonic interval, not the app wall clock.
+      };
+      const authorized=await approved(stage,presentation,proof,readUsable);
+      if(!authorized.result||cancellation.aborted) return pending();
+      // The host is allowed to finish its approval fence asynchronously.
+      // Cancellation, revocation or settlement may have committed in that
+      // interval. Revalidate under core locks only, using the same approved
+      // snapshot; never emit the earlier URL or call the host again.
+      const started=process.hrtime.bigint();
+      const ready=await checked(stage,presentation,proof,authorized.approval,readUsable);
+      // The final core COMMIT is the redirect decision point. Bound its
+      // elapsed interval conservatively; do not use the application wall clock.
       if(!ready||cancellation.aborted||remaining(ready.deadline,ready.now,started)<=0) return pending();
       return {state:"redirect",url:ready.url};
     } catch {return pending();}
@@ -265,7 +279,7 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
       if(kind==="browser"&&(!proof||!checkProof(signing,digest,c.target.sessionId,epochKey,proof,c.now.getTime(),cutoff(c)))) return denied();
       return {scope:c.target,lookup:c.lookup,digest};
     });
-    const claimed=await approved(stage,kind,proof,async(t,c,terms)=>{
+    const {result:claimed}=await approved(stage,kind,proof,async(t,c,terms)=>{
       if(cancellation.aborted) return denied();
       const claim=await claimCheckout(t,{...c.target,binding:merchant,route,credentialVersion:q.credentialVersion});
       await fresh(t,c,kind,proof,digest,terms.deadline);
@@ -277,8 +291,7 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
     // A second fresh eligibility check may refuse dispatch but never claim
     // again. If a process dies after the claim, the attempt stays blocking.
     try {
-      const started=process.hrtime.bigint();
-      const gate=await approved(stage,kind,proof,async(t,c,terms)=>{
+      const readGate:ApprovalWork<{success:string;cancel:string;deadline:Date;now:number}>=async(t,c,terms)=>{
         if(!(await lockAttemptPayments(t,c.target,claim.claim.attemptId)).length) return denied();
         const row=await attemptById(t,c,claim.claim.attemptId).forUpdate().executeTakeFirst();
         if(!row||row.state!=="sending"||row.lease_owner!==claim.claim.owner||row.generation!==claim.claim.generation||
@@ -286,10 +299,21 @@ export function createCheckoutStart(config:ValidatedRooqxConfig,scope:Scope,epoc
         const deadline=admissionDeadline(new Date(Math.min(terms.deadline.getTime(),row.lease_until.getTime())),kind,proof);
         const now=await fresh(t,c,kind,proof,digest,deadline);
         return {...terms,deadline,now:now.getTime()};
-      });
+      };
+      const authorized=await approved(stage,kind,proof,readGate);
+      if(cancellation.aborted) return pending();
+      // A committed claim and prior host-fenced check alone are not permission
+      // to send after an asynchronous host release. The final committed core
+      // gate rechecks the same approval, token, order, current route, credential,
+      // generation and lease. No host callback or new claim follows this gate.
+      const started=process.hrtime.bigint();
+      const gate=await checked(stage,kind,proof,authorized.approval,readGate);
       const available=remaining(gate.deadline,gate.now,started);
       if(cancellation.aborted||available<=0) return pending();
       const dispatchSignal=AbortSignal.any([cancellation,AbortSignal.timeout(Math.min(available,15000))]);
+      // External I/O starts only after the final core gate COMMIT. A
+      // cancellation ordered after that decision cannot retract a send;
+      // existing settlement/late-evidence guards retain genuine money.
       const raw=await binding.send(Object.freeze({projectId:scope.projectId,environment:"test",account:q.account,
         credentialVersion:q.credentialVersion,reference:claim.reference,amountMinor:claim.amountMinor,currency:toCurrency(claim.currency),
         requestHash:claim.requestHash,...route,successUrl:gate.success,cancelUrl:gate.cancel,deadline:new Date(gate.deadline)}),dispatchSignal);

@@ -4,7 +4,7 @@ This module is the presentation/first-send composition for the existing
 SDK and domain. It neither verifies captures nor settles them. It uses
 lockCheckout, claimCheckout, saveCheckoutResponse and markCheckoutUncertain;
 only a definite committed claim from the current invocation can send once,
-after a second fresh scoped gate. Failed or ambiguous calls never reacquire
+after the host-fenced check and a final fresh core gate. Failed or ambiguous calls never reacquire
 that claim. The existing workers recover the original reference.
 Subscription mode and marked conversion are explicitly refused, including
 saved redirects.
@@ -42,7 +42,33 @@ hash, original actor audit, owner, active account, qualified credentials,
 route and expiry, exact approved merchant destinations/presentation,
 policyRef, effective terms hash and reservation under the checkout lock.
 It also checks the latest revision and recorded attempt route, including
-saved redirect reuse. The host must independently persist the effective
+saved redirect reuse.
+
+Correction 01: the host wrapper can release its approval fence
+asynchronously after the inner core commit. A successful inner result is
+not itself permission to send or hand out a redirect. Once the wrapper
+returns normally, the SDK makes one fresh core-only transaction using
+the same detached, independently approved snapshot. It reacquires
+customer/order/session, token, payment and attempt locks in the existing
+order, repeats scope, authorization/terms, readiness, account/credential,
+route and deadline checks, and verifies the original sending owner and
+generation or that the exact attempt is still usable. A cancellation
+committed during host release is therefore observed before the still-
+avoidable external action. No new claim, host callback loop or provider
+I/O runs inside the final transaction.
+
+The **final core commit** is the external-action decision point. Its
+monotonic elapsed duration and abort/deadline are checked before the
+synchronous handoff or start of transport; this is not atomic with
+provider I/O. Cancellation ordered after that gate cannot retract a
+possible send. Keep the attempt blocking and use existing
+saveCheckoutResponse/markCheckoutUncertain and reconciliation evidence;
+for a genuine later capture only the existing settlement/recovery path
+accounts money without improperly activating or fulfilling a cancelled
+order. Host changes after approval-fence release must be coordinated
+with the authoritative core cancellation/hold and restore fence; the SDK
+does not infer external inventory state or repeatedly reauthorize against
+an arbitrary host callback. The host must independently persist the effective
 Task 035 terms without policyRef and not recreate them from the lookup.
 The lookup supplies scoped identity and IDs only. A provider request
 contains the persisted reference, integer amount and currency, bound
