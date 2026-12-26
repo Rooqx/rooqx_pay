@@ -23,6 +23,8 @@ import { webhookHandler } from "../http/webhooks";
 import { persistDelivery } from "../../orchestration/webhooks/inbox";
 import { createRecoveryHandlers } from "../http/recovery";
 import { adapters } from "../http";
+import { createCheckoutStart } from "../hosted-checkout/start";
+import { checkoutHandlers } from "../http/checkout";
 import type { AuthorityResult,CheckoutInput,Currency,CustomerSource,Pay,PayConfig,ProviderId,Receipt,Subscription } from "../../types";
 import { sdkConfig } from "./config";
 import { cancelSchema,checkoutSchema,creditSchema,customerPage,extensionSchema,grantSchema,invalid,key,opaque,parse,
@@ -45,7 +47,7 @@ function guarded<T>(work:()=>Promise<T>):Promise<T> {
   return Promise.resolve().then(work).catch(e=>{throw e instanceof RooqxError?new RooqxError(e.code):new RooqxError("INTERNAL_ERROR");});
 }
 
-/** Server-only scoped composition. Checkout preparation never dispatches; Task 036 owns protected presentation/start.
+/** Server-only scoped composition. Checkout preparation never dispatches except explicit trusted redirect with an installed protected test binding.
  * Every SDK call reauthorizes the exact customer and business intent before a transaction. */
 export function createPay(input:PayConfig):Pay {
   if(typeof window!=="undefined") return unsupported();
@@ -199,13 +201,14 @@ export function createPay(input:PayConfig):Pay {
       return handle(request);
     });
   }
-  const http=adapters({...recovery,webhooks:endpoints},config.appOrigin??"http://127.0.0.1");
+  const start=c.startBinding?createCheckoutStart(config,scope,c.scopeEpoch,c.startBinding,tx,shutdown.signal):undefined;
+  const http=adapters({...recovery,webhooks:endpoints,...(start?{checkout:checkoutHandlers(start)}:{})},config.appOrigin??"http://127.0.0.1");
   const pay:Pay={
     checkout:{
       create:raw=>guarded(async()=>{
         const v=parse(checkoutSchema,raw) as unknown as CheckoutInput;
         // The inherited ordinary start refuses every subscription mode. Never manufacture conversion authority.
-        if(v.mode==="subscription"||v.presentation==="redirect") return unsupported();
+        if(v.mode==="subscription"||v.presentation==="redirect"&&!start) return unsupported();
         if(!config.appOrigin) return invalid();
         const successUrl=assertAllowedDestination(config,v.successUrl),cancelUrl=assertAllowedDestination(config,v.cancelUrl);
         const i:CustomerSource=v.customer?{customer:v.customer}:{customerId:v.customerId};
@@ -230,7 +233,7 @@ export function createPay(input:PayConfig):Pay {
         const registration=chosen?c.map.get(chosen):undefined;
         if(!registration) return unsupported();
         const a=await auth("checkout.create",i,{...v,approvedAmountMinor:String(amount),approvedCurrency:currency,terms,successUrl,cancelUrl,approvedProvider:registration,commandKey:businessKey,presentation:v.presentation??"hosted_page"});
-        return tx(async t=>{
+        const prepared=await tx(async t=>{
           const selected=await account(t,currency,v.provider);
           // Bind all route and destination intent in the immutable order hash, without retaining URLs or contact data.
           terms.policyRef=createHash("sha256").update(JSON.stringify([selected.accountId,selected.provider,successUrl,cancelUrl,v.presentation??"hosted_page"])).digest("hex");
@@ -262,9 +265,17 @@ export function createPay(input:PayConfig):Pay {
           const now=await t.readClockTimestamp();if(session.state!=="open"||session.expires_at<=now) throw new RooqxError("SESSION_EXPIRED");
           await t.db.insertInto("checkout_tokens").values({id:generateUuidV7(),project_id:scope.projectId,environment:scope.environment,session_id:sessionId,
             token_hash:checkoutCapabilityDigest(token)!,expires_at:session.expires_at,revoked_at:null}).execute();
-          return {sessionId,checkoutUrl:config.appOrigin+"/api/pay/checkout/"+token,provider:selected.provider,reference:v.order.reference};
+          return {sessionId,checkoutUrl:config.appOrigin+"/api/pay/checkout/"+token,provider:selected.provider,reference:v.order.reference,token};
         });
+        const {token,...created}=prepared;
+        if(v.presentation==="redirect") {
+          const result=await start!.start(token,"redirect");
+          // Never disguise an unresolved start as a fresh provider link.
+          return {...created,checkoutUrl:result.state==="redirect"?result.url:created.checkoutUrl,start:result};
+        }
+        return created;
       }),
+      presentation:token=>guarded(()=>start?start.presentation(token):unsupported()),
       getSession:raw=>guarded(async()=>{
         const v=parse(sessionSchema,raw);
         return withCustomer("checkout.getSession",v.customerId,v,async(t,o)=>{
@@ -384,7 +395,7 @@ export function createPay(input:PayConfig):Pay {
       }
       return counts;
     }),
-    async close(){shutdown.abort();await db.close();}
+    async close(){shutdown.abort();start?.close();await db.close();}
   };
   return Object.freeze(pay);
 }

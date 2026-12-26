@@ -138,6 +138,63 @@ export interface CheckoutCreated {
   sessionId:string; checkoutUrl:string; provider:ProviderId;
   /** Merchant order reference; a provider attempt reference is assigned at protected start. */
   reference:string;
+  /** Present only for an authorized server-side redirect initiation. Pending is not payment proof. */
+  start?:CheckoutStartResult;
+}
+export type CheckoutStartResult = {state:"redirect";url:string}|{state:"pending"};
+/** Browser-safe presentation. Never use this state to fulfill an order. */
+export interface CheckoutPresentation {
+  state:"ready"|"pending"|"completed"|"expired"|"cancelled";
+  amountMinor:string;currency:Currency;brand:string;
+  creditUnits?:string;items?:readonly {label:string;quantity:number;unitAmountMinor:string;discountMinor:string;taxMinor:string}[];
+  shippingMinor?:string;shippingTaxMinor?:string;
+  /** Submit only this proof by POST to this exact same-origin path. */
+  form?:{action:string;proof:string};
+}
+/** Lookup keys from the scoped core session, not supplied by the browser. */
+export interface CheckoutApprovalLookup {
+  projectId:string;environment:Environment;customerId:string;orderReference:string;orderRevision:number;sessionId:string;
+}
+/** Current host-owned, independently persisted quote and reservation. The host
+ * must fence replacement, cancellation and reservation changes while in use. */
+export interface CheckoutApproval extends CheckoutApprovalLookup {
+  actorId:string;commandKey:string;mode:"payment"|"credits";
+  amountMinor:string;currency:Currency;terms:unknown;reservationExpiresAt:Date|null;
+  account:ProviderAccount;successUrl:string;cancelUrl:string;
+  presentation:"hosted_page"|"custom"|"redirect";
+}
+/** Test-only first-send qualification from the installation owner, not from
+ * a checkout request. Does not qualify any live or sandbox rail. */
+export interface SyntheticCheckoutQualification {
+  account:ProviderAccount;credentialVersion:number;credentialSource:"environment"|"vault";
+  /** Independent credential evidence from the synthetic installation owner. */
+  credentialEvidence:{binding:ProviderAccount&{projectId:string;environment:"test"};purpose:"api";version:number;source:"environment"|"vault";status:"verified"};
+  method:"card"|"bank_transfer"|"direct_debit"|"mobile_money";region:string;apiVersion:string;
+  currency:Currency;minMinor:string;maxMinor:string;validUntil:string;origins:readonly string[];
+  endpoints:readonly {method:"GET"|"POST"|"PUT"|"DELETE"|"PATCH";path:string}[];
+}
+/** Narrow, committed first-send envelope. No customer contact, bearer URL,
+ * form proof, feature grants or merchant credentials are passed here. */
+export interface SyntheticCheckoutSend {
+  projectId:string;environment:"test";account:ProviderAccount;credentialVersion:number;
+  reference:string;amountMinor:string;currency:Currency;requestHash:string;
+  method:SyntheticCheckoutQualification["method"];region:string;apiVersion:string;
+  successUrl:string;cancelUrl:string;deadline:Date;
+}
+export interface SyntheticCheckoutResponse {
+  remoteSessionId:string;remoteIntentId?:string;remoteItemId?:string;url:string;expiresAt:Date;
+}
+/** Explicit server installation boundary; disabled by default. Use only with
+ * synthetic transport and an independent durable nonce journal. No raw DB
+ * authority is exposed. The host must hold its persisted approval lock until
+ * use resolves and must not retry use. Never construct from request data. */
+export interface CheckoutStartBinding {
+  kind:"synthetic-checkout-v1";projectId:string;environment:"test";installationId:string;readinessNonce:string;
+  brand:string;qualification:SyntheticCheckoutQualification;
+  withApproval(lookup:Readonly<CheckoutApprovalLookup>,use:(approval:CheckoutApproval|null)=>Promise<void>):Promise<void>;
+  send(request:Readonly<SyntheticCheckoutSend>,signal:AbortSignal):Promise<SyntheticCheckoutResponse>;
+  reserveNonce(keyFingerprint:string,nonce:Uint8Array):Promise<boolean>;
+  isTempKeyActive():boolean;
 }
 export interface Receipt {
   id:string; projectId:string; environment:Environment; customerId:string;
@@ -221,6 +278,8 @@ export interface PayConfig {
   recovery?:RecoveryBinding;
   admin?:{mode:"disabled"}|{mode:"embedded";authorize(request:unknown):unknown};
   checkout?:{pullVerifyOnStatus?:boolean};
+  /** Explicit test-only protected checkout installation. Omission disables start and presentation. */
+  checkoutStart?:CheckoutStartBinding;
   /** Dedicated, independent, 32-byte status admission key and trusted socket/proxy address. */
   status?:{rateKey:Uint8Array;clientIp(request:Request):string};
   hooks?:{onPaymentSucceeded?(receipt:Receipt):Promise<void>|void};
@@ -234,6 +293,8 @@ export interface Pay {
   checkout:{
     /** Prepare one authorized order revision. No charge occurs until protected start. */
     create(input:CheckoutInput):Promise<CheckoutCreated>;
+    /** Read the capability-scoped summary and short-lived form proof for custom presentation. */
+    presentation(token:string):Promise<CheckoutPresentation>;
     /** A server-only, ownership-checked receipt read; never use browser status to fulfill. */
     getSession(input:SessionInput):Promise<CheckoutSession>;
   };

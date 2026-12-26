@@ -6,6 +6,7 @@ export function httpResponse(status:number,allow?:string) {
     "X-Content-Type-Options":"nosniff",...(allow?{Allow:allow}:{})}});
 }
 export interface HttpRoutes {
+  checkout?:{show:(request:Request,token:string)=>Promise<Response>;start:(request:Request,token:string)=>Promise<Response>};
   status:(request:Request,token:string)=>Promise<Response>;
   cron:HttpHandler;
   scheduled:HttpHandler;
@@ -19,6 +20,13 @@ export function createHttpRouter(routes:HttpRoutes):HttpHandler {
       // The scheduled GET is intentionally not mounted in the general catch-all.
       const status=/^\/api\/pay\/sessions\/([A-Za-z0-9_-]{43})\/status$/.exec(path);
       if(status) return request.method==="GET"?await routes.status(request,status[1]!):httpResponse(405,"GET");
+      const checkout=/^\/api\/pay\/checkout\/([A-Za-z0-9_-]{43})(\/start)?$/.exec(path);
+      if(checkout) {
+        const method=checkout[2]?"POST":"GET";
+        if(request.method!==method) return httpResponse(405,method);
+        if(!routes.checkout) return httpResponse(503);
+        return await (checkout[2]?routes.checkout.start:routes.checkout.show)(request,checkout[1]!);
+      }
       const provider=/^\/api\/pay\/webhooks\/(stripe|paystack|flutterwave)$/.exec(path);
       if(provider) {
         if(request.method!=="POST") return httpResponse(405,"POST");
