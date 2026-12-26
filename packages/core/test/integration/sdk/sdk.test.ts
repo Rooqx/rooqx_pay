@@ -1,7 +1,7 @@
 import { afterAll,beforeAll,expect,test } from "vitest";
 import { Pool } from "pg";
 import { createPay } from "../../../src";
-import type { CheckoutInput,Pay,PayConfig,Receipt } from "../../../src/types";
+import type { CheckoutInput,Pay,PayConfig } from "../../../src/types";
 import { startPostgres,type PostgresHarness } from "../postgres";
 import { provision,installConversionSchema,roles,insert } from "../owner-integration-fixtures";
 import { createDatabaseClientFromConfig,type DatabaseClient } from "../../../src/infra/database/client";
@@ -13,16 +13,16 @@ import { resolveCustomer,bindProviderCustomer } from "../../../src/domain/custom
 import { claimCheckout } from "../../../src/domain/checkout/attempts";
 import { settleObservation } from "../../../src/domain/settlement";
 import { persistPlanRevision } from "../../../src/domain/subscriptions";
-import { deliverOrder } from "./host-example";
+import { authorizeQuote,deliverOrder,persistQuote } from "./host-example";
 import { stripe } from "../../../src/infra/providers/stripe";
 import { createHash,createHmac } from "node:crypto";
 
 const schema="sdk_035",origin="https://shop.example",nonce=id();
 let h:PostgresHarness,pool:Pool,host:Pool,db:DatabaseClient<DatabaseSchema>,pay:Pay,config:PayConfig;
 let projectId:string,customerId:string,otherId:string,accountId:string,remoteCustomerId:string;
-let authorizedOrder:CheckoutInput|undefined,allowForeign=false;
+let allowForeign=false;
 let binding:{projectId:string;environment:"test";accountId:string;provider:"stripe";merchantRef:string};
-let receipt:Receipt;
+
 async function tx<T>(work:(t:DatabaseTransaction<DatabaseSchema>)=>Promise<T>) {
   const r=await runTransaction(db,work);if(r.status!=="committed")throw r.error;return r.value;
 }
@@ -33,7 +33,7 @@ beforeAll(async()=>{
   pool=new Pool({connectionString:h.databaseUrl,options:`-c role=${roles.runtime}`,max:16});
   host=new Pool({connectionString:h.databaseUrl});
   for(const q of [
-    "CREATE TABLE host_orders(reference text PRIMARY KEY,customer_id text,project_id text,environment text,revision int,amount_minor int,currency text,paid boolean DEFAULT false)",
+    "CREATE TABLE host_orders(reference text PRIMARY KEY,customer_id text,project_id text,environment text,revision int,amount_minor int,currency text,actor_id text NOT NULL,identity jsonb NOT NULL,approval jsonb NOT NULL,paid boolean DEFAULT false)",
     "CREATE TABLE host_receipts(id text PRIMARY KEY,reference text,payment text)",
     "CREATE TABLE host_fulfillment(reference text PRIMARY KEY,receipt_id text UNIQUE)"]) await host.query(q);
   db=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",database:pool,schema}));
@@ -52,19 +52,20 @@ beforeAll(async()=>{
     plans:{pro:{amountMinor:1000,currency:"USD",interval:"month",entitlements:["pro"],trialDays:3}},planRevisions:{pro:pinned.id},
     privacy:{installationId:"sdk-install",readinessNonce:nonce},status:{rateKey:createHash("sha256").update("synthetic-status").digest(),clientIp:()=>"127.0.0.1"},
     hooks:{onPaymentSucceeded:async r=>deliverOrder(host,r)},
-    authorize:r=>{
+    authorize:async r=>{
+      if(r.projectId!==projectId||r.environment!=="test") return null;
+      if(r.operation==="checkout.create") return authorizeQuote(host,principal(),r);
       if(r.identity.customerId!==customerId&&!allowForeign) return null;
-      if(r.operation==="checkout.create") {
-        const intent=r.intent as CheckoutInput;
-        if(!authorizedOrder||intent.order.reference!==authorizedOrder.order.reference||intent.mode!==authorizedOrder.mode||
-          ("amountMinor" in authorizedOrder&&intent.amountMinor!==authorizedOrder.amountMinor)||intent.currency!==authorizedOrder.currency||
-          intent.successUrl!==authorizedOrder.successUrl||intent.cancelUrl!==authorizedOrder.cancelUrl) return null;
-      }
       return {actorId:"host",projectId,environment:"test",identity:r.identity};
     }};
   pay=createPay(config);
 });
 afterAll(async()=>{await pay?.close();await db?.close();await pool?.end();await host?.end();await h?.stop();});
+const principal=()=>({actorId:"host",projectId,environment:"test" as const,identity:{customerId}});
+const registration=()=>({provider:"stripe" as const,accountId,merchantRef:binding.merchantRef});
+async function approve(input:CheckoutInput) {
+  await persistQuote(host,principal(),"host",customerId,input,registration());
+}
 function checkout(mode:"payment"|"credits"="payment"):CheckoutInput {
   const common={customerId,order:{reference:id(),revision:1},currency:"USD" as const,amountMinor:100,successUrl:origin+"/ok",cancelUrl:origin+"/cancel",idempotencyKey:id()};
   return mode==="payment"?{...common,mode}:{...common,mode,creditAmount:25};
@@ -81,8 +82,7 @@ async function syntheticCapture(input:CheckoutInput,sessionId:string) {
   return result;
 }
 test("authorized checkout converges, browser status has no receipt, and one host effect survives hook replay",async()=>{
-  const input={...checkout(),features:["download"]} as CheckoutInput;authorizedOrder=input;
-  await host.query("INSERT INTO host_orders(reference,customer_id,project_id,environment,revision,amount_minor,currency) VALUES($1,$2,$3,'test',1,100,'USD')",[input.order.reference,customerId,projectId]);
+  const input={...checkout(),features:["download"]} as CheckoutInput;await approve(input);
   const [a,b]=await Promise.all([pay.checkout.create(input),pay.checkout.create(input)]);
   expect(a.sessionId).toBe(b.sessionId);expect(a.checkoutUrl).not.toBe(b.checkoutUrl);
   const token=a.checkoutUrl.split("/").at(-1)!;
@@ -96,7 +96,7 @@ test("authorized checkout converges, browser status has no receipt, and one host
   expect(before.receipt).toBeNull();
   expect((await syntheticCapture(input,a.sessionId)).disposition).toBe("fulfilled");
   const result=await pay.checkout.getSession({customerId,sessionId:a.sessionId,orderReference:input.order.reference,orderRevision:1});
-  expect(result.receipt).not.toBeNull();receipt=result.receipt!;
+  expect(result.receipt).not.toBeNull();const receipt=result.receipt!;
   expect(await pay.entitlements.check(customerId,"download")).toBe(true);
   expect(await (await pay.nextHandler().GET(new Request(request.url))).json()).toEqual({state:"completed",pollAfterMs:null});
   allowForeign=true;
@@ -118,7 +118,7 @@ test("credit grant and deduction use stable command; purchased credits fulfilled
   expect(await pay.credits.deduct(d)).toEqual(await pay.credits.deduct(d));
   expect(await pay.credits.getBalance(customerId)).toEqual({available:4,held:0,expired:0});
   await expect(pay.credits.deduct({...d,units:100,idempotencyKey:id()})).rejects.toMatchObject({code:"VALIDATION_ERROR"});
-  const input=checkout("credits");authorizedOrder=input;const a=await pay.checkout.create(input);
+  const input=checkout("credits");await approve(input);const a=await pay.checkout.create(input);
   await syntheticCapture(input,a.sessionId);
   expect(await pay.credits.getBalance(customerId)).toMatchObject({available:29});
   const page=await pay.credits.getHistory({customerId,limit:1});expect(page.items).toHaveLength(1);expect(page.nextCursor).not.toBeNull();
@@ -135,12 +135,23 @@ test("cardless trial, entitlement and cancellation reuse local domain; ordinary 
   expect(await pay.subscriptions.cancel({customerId,...a,reason:"requested",idempotencyKey:id()})).toEqual({status:"completed"});
 });
 test("refund is an authorized persisted reservation, not provider success",async()=>{
-  const v={customerId,paymentId:receipt.paymentId,amountMinor:25,reason:"return",idempotencyKey:id()};
+  const input=checkout();await approve(input);
+  const session=await pay.checkout.create(input);
+  expect((await syntheticCapture(input,session.sessionId)).disposition).toBe("fulfilled");
+  const paid=await pay.checkout.getSession({customerId,sessionId:session.sessionId,orderReference:input.order.reference,orderRevision:1});
+  expect(paid.receipt).not.toBeNull();
+  const v={customerId,paymentId:paid.receipt!.paymentId,amountMinor:25,reason:"return",idempotencyKey:id()};
   const a=await pay.refunds.create(v);expect(a.status).toBe("pending");
   expect(await pay.refunds.create(v)).toEqual(a);
   expect(await pay.refunds.get({customerId,paymentId:v.paymentId,refundId:a.id})).toEqual(a);
   expect((await pay.refunds.list({customerId,paymentId:v.paymentId})).items).toContainEqual(a);
   await expect(pay.refunds.create({...v,amountMinor:101,idempotencyKey:id()})).rejects.toBeDefined();
+  await expect(pay.refunds.create({...v,amountMinor:76,idempotencyKey:id()})).rejects.toBeDefined();
+  allowForeign=true;
+  try {await expect(pay.refunds.get({customerId:otherId,paymentId:v.paymentId,refundId:a.id})).rejects.toBeDefined();}
+  finally{allowForeign=false;}
+  const rows=await pool.query(`SELECT amount_minor,status,sent_at,remote_id,attempts FROM ${schema}.refunds WHERE payment_id=$1`,[v.paymentId]);
+  expect(rows.rows).toMatchObject([{amount_minor:"25",status:"pending",sent_at:null,remote_id:null,attempts:0}]);
 });
 test("SDK closes only owned resources; stale privacy nonce fails before reads",async()=>{
   const another=createPay({...config,privacy:{installationId:"sdk-install",readinessNonce:id()}});
@@ -154,7 +165,9 @@ test("signed raw webhook is durably deduplicated via public SDK; tampered bytes 
     readWebhookSecret:()=>secret,authorize:()=>undefined,webhookExpectation:()=>undefined});
   const another=createPay({...config,webhooks:[{provider:"stripe",adapter,admit:async()=>true}]});
   try {
-    const transaction=(await pool.query(`SELECT reference FROM ${schema}.provider_transactions LIMIT 1`)).rows[0].reference as string;
+    const input=checkout();await approve(input);const session=await pay.checkout.create(input);
+    await syntheticCapture(input,session.sessionId);
+    const transaction=(await pool.query(`SELECT reference FROM ${schema}.provider_transactions WHERE session_id=$1`,[session.sessionId])).rows[0].reference as string;
     const t=Math.floor(Date.now()/1000);
     const body=JSON.stringify({id:"evt_sdk_synthetic",object:"event",created:t,livemode:false,api_version:providerScope.apiVersion,type:"checkout.session.completed",data:{object:{
       id:"cs_test_synthetic",object:"checkout.session",created:t,livemode:false,mode:"payment",currency:"usd",amount_total:100,client_reference_id:transaction,
@@ -171,10 +184,13 @@ test("signed raw webhook is durably deduplicated via public SDK; tampered bytes 
 test("guest mirror requires exact trusted contact; raw email and metadata stay outside core",async()=>{
   const identity={externalId:"guest_"+id(),email:"guest@example.test"};
   const input:CheckoutInput={customer:identity,order:{reference:id(),revision:1},mode:"payment",amountMinor:100,currency:"USD",successUrl:origin+"/ok",cancelUrl:origin+"/cancel"};
+  const guestPrincipal={actorId:"guest-host",projectId,environment:"test" as const,identity:{customer:identity}};
+  // The guest has an authenticated host identity before any core customer exists.
+  // This preparation-only case does not deliver a receipt or claim a core ID.
+  await persistQuote(host,guestPrincipal,"guest-host",identity.externalId,input,registration());
+  expect((await pool.query(`SELECT id FROM ${schema}.customers WHERE external_id=$1`,[identity.externalId])).rowCount).toBe(0);
   const guest=createPay({...config,resolveCustomer:externalId=>externalId===identity.externalId?identity:null,
-    authorize:r=>r.operation==="checkout.create"&&r.identity.customer?.externalId===identity.externalId&&
-      r.identity.customer.email===identity.email&&(r.intent as CheckoutInput).order.reference===input.order.reference?
-      {actorId:"guest-host",projectId,environment:"test",identity:r.identity}:null});
+    authorize:r=>authorizeQuote(host,guestPrincipal,r)});
   try {
     await expect(guest.checkout.create({...input,customer:{...identity,email:"changed@example.test"}})).rejects.toMatchObject({code:"VALIDATION_ERROR"});
     const a=await guest.checkout.create(input),b=await guest.checkout.create(input);expect(a.sessionId).toBe(b.sessionId);
@@ -184,9 +200,65 @@ test("guest mirror requires exact trusted contact; raw email and metadata stay o
 });
 
 test("an authorized replay cannot reissue a capability for an order put on hold",async()=>{
-  const input=checkout();authorizedOrder=input;const result=await pay.checkout.create(input);
+  const input=checkout();await approve(input);const result=await pay.checkout.create(input);
   await pool.query(`UPDATE ${schema}.orders SET hold_reason='synthetic_hold' WHERE external_ref=$1`,[input.order.reference]);
   await expect(pay.checkout.create(input)).rejects.toMatchObject({code:"SESSION_EXPIRED"});
   expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.checkout_tokens WHERE session_id=$1`,[result.sessionId])).rows[0].n).toBe(1);
   expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.provider_transactions WHERE session_id=$1`,[result.sessionId])).rows[0].n).toBe(0);
+});
+
+test("F27 approval for 25 credits cannot authorize 250 at the same price, including replay",async()=>{
+  const expected=checkout("credits");await approve(expected);
+  const prior=await pay.credits.getBalance(customerId);
+  const changed={...expected,creditAmount:250} as CheckoutInput;
+  await expect(pay.checkout.create(changed)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.orders WHERE external_ref=$1`,[expected.order.reference])).rows[0].n).toBe(0);
+  expect(await pay.credits.getBalance(customerId)).toEqual(prior);
+  const valid=await pay.checkout.create(expected);
+  await expect(pay.checkout.create(changed)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.checkout_tokens WHERE session_id=$1`,[valid.sessionId])).rows[0].n).toBe(1);
+  await syntheticCapture(expected,valid.sessionId);
+  expect((await pay.credits.getBalance(customerId)).available).toBe(prior.available+25);
+});
+test("F27 approved download cannot gain an unapproved feature; persisted quote binds all terms",async()=>{
+  const expected={...checkout(),features:["download"],order:{reference:id(),revision:1,reservationExpiresAt:new Date(Date.now()+600000),
+    lineItems:[{lineId:"line1",sku:"download",quantity:1,unitAmountMinor:100,taxMinor:0,discountMinor:0}],shippingMinor:0,shippingTaxMinor:0}} as CheckoutInput;
+  await approve(expected);
+  const changes=[
+    {...expected,features:["download","other"]},{...expected,customerId:otherId},{...expected,idempotencyKey:id()},
+    {...expected,order:{...expected.order,revision:2}},{...expected,order:{...expected.order,reservationExpiresAt:new Date(Date.now()+900000)}},
+    {...expected,presentation:"custom"},{...expected,successUrl:origin+"/cancel"},{...expected,cancelUrl:origin+"/ok"},
+    {...expected,order:{...expected.order,lineItems:[{lineId:"line1",sku:"changed",quantity:1,unitAmountMinor:100,taxMinor:0,discountMinor:0}]}}
+  ] as CheckoutInput[];
+  for(const changed of changes) await expect(pay.checkout.create(changed)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.orders WHERE external_ref=$1`,[expected.order.reference])).rows[0].n).toBe(0);
+  const valid=await pay.checkout.create(expected);
+  for(const changed of changes) await expect(pay.checkout.create(changed)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+  expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.checkout_tokens WHERE session_id=$1`,[valid.sessionId])).rows[0].n).toBe(1);
+  await syntheticCapture(expected,valid.sessionId);
+  expect(await pay.entitlements.check(customerId,"download")).toBe(true);
+  expect(await pay.entitlements.check(customerId,"other")).toBe(false);
+});
+
+test("F27 approved pack and resolved account cannot change on restart or replay",async()=>{
+  const input={customerId,order:{reference:id(),revision:1},mode:"credits",packId:"bundle",successUrl:origin+"/ok",cancelUrl:origin+"/cancel",idempotencyKey:id()} as const;
+  const pack={amountMinor:100,currency:"USD" as const,creditAmount:25};
+  await persistQuote(host,principal(),"host",customerId,input,registration(),pack);
+  const otherAccount={provider:"paystack" as const,accountId:id(),merchantRef:"merchant_synthetic"};
+  await insert(h.client,schema,"merchant_provider_accounts",{id:otherAccount.accountId,project_id:projectId,environment:"test",provider:otherAccount.provider,merchant_ref:otherAccount.merchantRef,verified_at:new Date()});
+  const valid=createPay({...config,packs:{bundle:pack}});
+  const changed=createPay({...config,packs:{bundle:{...pack,creditAmount:250}}});
+  const rerouted=createPay({...config,packs:{bundle:pack},providers:[registration(),otherAccount],routing:{byCurrency:{USD:"paystack"}}});
+  try {
+    await expect(changed.checkout.create(input)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+    await expect(rerouted.checkout.create(input)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+    expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.orders WHERE external_ref=$1`,[input.order.reference])).rows[0].n).toBe(0);
+    const session=await valid.checkout.create(input);
+    await expect(changed.checkout.create(input)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+    await expect(rerouted.checkout.create(input)).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+    expect((await pool.query(`SELECT count(*)::int n FROM ${schema}.checkout_tokens WHERE session_id=$1`,[session.sessionId])).rows[0].n).toBe(1);
+    const prior=await valid.credits.getBalance(customerId);
+    await syntheticCapture(input,session.sessionId);
+    expect((await valid.credits.getBalance(customerId)).available).toBe(prior.available+25);
+  } finally {await Promise.all([valid.close(),changed.close(),rerouted.close()]);}
 });

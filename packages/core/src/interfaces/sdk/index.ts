@@ -1,6 +1,7 @@
 import { createHash,randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "kysely";
+import { z } from "zod";
 import { assertAllowedDestination } from "../../foundation/config";
 import { RooqxError } from "../../foundation/errors";
 import { isSupportedCurrency } from "../../foundation/money";
@@ -25,7 +26,7 @@ import { adapters } from "../http";
 import type { AuthorityResult,CheckoutInput,Currency,CustomerSource,Pay,PayConfig,ProviderId,Receipt,Subscription } from "../../types";
 import { sdkConfig } from "./config";
 import { cancelSchema,checkoutSchema,creditSchema,customerPage,extensionSchema,grantSchema,invalid,key,opaque,parse,
-  refundGetSchema,refundListSchema,refundSchema,sessionSchema,snapshot,subscriptionSchema,trialSchema,unsupported,uuid } from "./validation";
+  refundGetSchema,refundListSchema,refundSchema,sessionSchema,snapshot,subscriptionSchema,trialSchema,unsupported,uuid,nonnegative } from "./validation";
 
 type Tx=DatabaseTransaction<DatabaseSchema>;
 // A blocked domain claim may itself commit audit or review state. Return the
@@ -48,7 +49,9 @@ function guarded<T>(work:()=>Promise<T>):Promise<T> {
  * Every SDK call reauthorizes the exact customer and business intent before a transaction. */
 export function createPay(input:PayConfig):Pay {
   if(typeof window!=="undefined") return unsupported();
-  const c=sdkConfig(input),{config,scope}=c;
+  let c:ReturnType<typeof sdkConfig>;
+  try {c=sdkConfig(input);} catch(e) {throw new RooqxError(e instanceof RooqxError?e.code:"VALIDATION_ERROR");}
+  const {config,scope}=c;
   const db=createDatabaseClientFromConfig<DatabaseSchema>(config);
   const shutdown=new AbortController();
   async function ready(tx:Tx) {
@@ -161,7 +164,18 @@ export function createPay(input:PayConfig):Pay {
   const status=c.statusKey?createStatusReader(db,scope,{rateKey:c.statusKey,pullVerifyOnStatus:false,
     observe:async()=>unsupported()}):undefined;
   const recovery=createRecoveryHandlers({...(c.cronSecret?{cronSecret:c.cronSecret}:{}),...(c.vercelSecret?{vercelSecret:c.vercelSecret}:{}),
-    reconcile:async()=>unsupported(),
+    reconcile:async signal=>{
+      if(!c.reconcile) return unsupported();
+      const cancellation=AbortSignal.any([shutdown.signal,signal]);
+      const ensure=()=>{if(cancellation.aborted) throw new RooqxError("OUTCOME_UNKNOWN");};
+      ensure();await tx(async()=>undefined);ensure();
+      // The installed service owns the 30-second budget, leases, rotation,
+      // account cooldowns and restore fencing. Do not install a second sweep.
+      const result=await c.reconcile(cancellation);
+      ensure();await tx(async()=>undefined);ensure();
+      return parse(z.strictObject({processed:nonnegative,healed:nonnegative,skipped:nonnegative,
+        remaining:nonnegative.nullable(),durationMs:nonnegative,partialFailures:nonnegative}),result);
+    },
     clientIp:request=>c.clientIp?.(request)??invalid(),status:async(token,ip,signal)=>{
       await tx(async()=>undefined);
       if(!status) return unsupported();
@@ -215,7 +229,7 @@ export function createPay(input:PayConfig):Pay {
         const chosen=v.provider??c.routes.byCurrency?.[currency]??c.routes.fallback;
         const registration=chosen?c.map.get(chosen):undefined;
         if(!registration) return unsupported();
-        const a=await auth("checkout.create",i,{...v,approvedAmountMinor:String(amount),approvedCurrency:currency,terms,successUrl,cancelUrl,approvedProvider:registration});
+        const a=await auth("checkout.create",i,{...v,approvedAmountMinor:String(amount),approvedCurrency:currency,terms,successUrl,cancelUrl,approvedProvider:registration,commandKey:businessKey,presentation:v.presentation??"hosted_page"});
         return tx(async t=>{
           const selected=await account(t,currency,v.provider);
           // Bind all route and destination intent in the immutable order hash, without retaining URLs or contact data.

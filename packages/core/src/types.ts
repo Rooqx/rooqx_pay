@@ -187,6 +187,17 @@ export interface AuthorityRequest {
   intent:unknown;
 }
 export interface AuthorityResult {actorId:string; projectId:string; environment:Environment; identity:CustomerSource}
+/** Redacted summary of the installed common recovery service, not financial evidence. */
+export interface RecoverySummary {
+  processed:number; healed:number; skipped:number; remaining:number|null; durationMs:number; partialFailures:number;
+}
+/** Trusted installation binding. Construct only from the already installed scoped
+ * recovery service, with its independent transport, restore and cleanup authority.
+ * The SDK neither creates that authority nor owns the bound service's lifecycle. */
+export interface RecoveryBinding {
+  projectId:string; environment:Environment; installationId:string; readinessNonce:string;
+  reconcile(signal:AbortSignal):Promise<RecoverySummary>;
+}
 /** Host-only configuration. No SDK method or callback belongs in a browser bundle. */
 export interface PayConfig {
   environment:Environment; deployment?:"local"|"deployed"; database?:string|{query(...args:never[]):unknown;connect():unknown};
@@ -206,6 +217,8 @@ export interface PayConfig {
   planRevisions?:Readonly<Record<string,string>>; packs?:Readonly<Record<string,PackConfig>>;
   vault?:{enabled:boolean}; security?:{checkoutSigningKey?:string|Uint8Array;tempDataEncryptionKey?:string|Uint8Array};
   cron?:{enabled:boolean}; vercelCron?:{enabled:boolean};
+  /** Required when either scheduler is enabled; must match the exact current installation epoch. */
+  recovery?:RecoveryBinding;
   admin?:{mode:"disabled"}|{mode:"embedded";authorize(request:unknown):unknown};
   checkout?:{pullVerifyOnStatus?:boolean};
   /** Dedicated, independent, 32-byte status admission key and trusted socket/proxy address. */

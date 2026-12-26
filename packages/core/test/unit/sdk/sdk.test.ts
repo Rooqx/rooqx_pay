@@ -86,3 +86,32 @@ test("versioned keyring, shorthand and rotation collision rules at public startu
     expect(()=>createPay(config())).toThrow();
   }finally{vi.unstubAllEnvs();}
 });
+
+test("startup preflights nested data and never calls getters or proxy traps",async()=>{
+  const getter=vi.fn(()=>{throw Error("synthetic-canary");});
+  const accessor=Object.defineProperty({},"pullVerifyOnStatus",{get:getter,enumerable:true});
+  const proxied=new Proxy({},{get:getter,ownKeys:getter});
+  const sparse=Object.defineProperty(Array(1),"0",{get:getter,enumerable:true});
+  for(const malformed of [false,1,null,[],new Date(0),accessor,proxied,{extra:true}])
+    expect(()=>createPay({...config(),checkout:malformed} as PayConfig)).toThrow(expect.objectContaining({code:"VALIDATION_ERROR"}));
+  for(const malformed of [{allowedDestinations:sparse},{providers:null},{routing:null},{planRevisions:null},{status:null},{hooks:null},
+    {privacy:proxied},{recovery:proxied},{cron:{enabled:1}},{plans:{pro:proxied}},{packs:{bundle:proxied}},
+    {security:Object.defineProperty({},"checkoutSigningKey",{get:getter,enumerable:true})}])
+    expect(()=>createPay({...config(),...malformed} as PayConfig)).toThrow(expect.objectContaining({code:"VALIDATION_ERROR"}));
+  expect(getter).not.toHaveBeenCalled();
+  await createPay({...config(),checkout:{pullVerifyOnStatus:false},cron:{enabled:false},vercelCron:{enabled:false}}).close();
+});
+test("scheduler configuration rejects same secret, unbound service and mismatched installation before connection",async()=>{
+  const c=config(),first="synthetic-sdk-cron-0123456789-abcdefghijklmnop",second="synthetic-sdk-scheduled-9876543210-zyxwvutsrq";
+  const reconcile=vi.fn(async()=>{throw Error("must not run");});
+  const enabled={...c,cron:{enabled:true},vercelCron:{enabled:true}};
+  const recovery={projectId:c.projectId,environment:c.environment,...c.privacy,reconcile};
+  try {
+    vi.stubEnv("RQXP_CRON_SECRET",first);vi.stubEnv("CRON_SECRET",first);
+    expect(()=>createPay({...enabled,recovery})).toThrow(expect.objectContaining({code:"VALIDATION_ERROR"}));
+    vi.stubEnv("CRON_SECRET",second);
+    expect(()=>createPay(enabled)).toThrow(expect.objectContaining({code:"UNSUPPORTED_CAPABILITY"}));
+    expect(()=>createPay({...enabled,recovery:{...recovery,installationId:"other"}})).toThrow(expect.objectContaining({code:"VALIDATION_ERROR"}));
+    const pay=createPay({...enabled,recovery});await pay.close();expect(reconcile).not.toHaveBeenCalled();
+  } finally {vi.unstubAllEnvs();}
+});

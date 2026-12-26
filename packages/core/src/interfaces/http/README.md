@@ -31,9 +31,13 @@ returns state and polling delay, never a receipt or provider identifier.
   transaction commits. Core fulfillment is already complete.
 - The installed protected recovery runtime requires the actual qualified
   payment, refund, subscription and conversion-reader/cleanup wiring.
-  This SDK does not invent those services: authenticated cron returns 503
-  until that composition can be supplied. Existing recovery runtime and
-  conversion endpoint are unmodified. Do not deploy the SDK as a replacement
-  for a functioning recovery installation. Task 036 owns hosted GET/start,
+  Pass the already installed trusted `PayConfig.recovery` binding (exact
+  project/environment/installation/nonce and bound reconcile function).
+  Enabling either route without this binding rejects startup. The SDK
+  checks restored scope and cancellation before/after the existing service;
+  it does not duplicate its budget, cooldowns or worker authority. Invalid
+  credentials deny before admission; failures are redacted 503. Existing
+  recovery runtime and conversion endpoint are unmodified. Do not replace
+  a functioning scheduler until full installation qualification is proven. Task 036 owns hosted GET/start,
   capability use, CSRF, approved return URLs and provider dispatch; Task 037
   owns admin actions. All unregistered routes deny.
