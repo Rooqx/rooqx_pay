@@ -29,10 +29,14 @@ function discovery(scope:RepairScope,workClass:"money"|"subscriptions") {
       ((a.state IN ('sending','usable','uncertain','review','superseded') AND a.next_reconcile_at IS NULL)
         OR coalesce(p.missing_date,false)) AS missing_date
     FROM provider_transactions a
-    LEFT JOIN LATERAL (SELECT min(coalesce(next_reconcile_at,created_at)) AS due_at,
+    -- Aggregate the same scoped pending payments once, rather than scanning the
+    -- dense payment cohort per attempt. The original due age and missing-date
+    -- lane remain unchanged, including attempts with no pending payment.
+    LEFT JOIN (SELECT attempt_id,min(coalesce(next_reconcile_at,created_at)) AS due_at,
       bool_or(next_reconcile_at IS NULL) AS missing_date FROM payments
-      WHERE project_id=a.project_id AND environment=a.environment AND attempt_id=a.id
-      AND status IN ('pending','processing','uncertain','quarantined')) p ON true
+      WHERE project_id=${scope.projectId} AND environment=${scope.environment}
+      AND status IN ('pending','processing','uncertain','quarantined')
+      GROUP BY attempt_id) p ON p.attempt_id=a.id
     WHERE a.project_id=${scope.projectId} AND a.environment=${scope.environment}
       AND (a.state IN ('sending','usable','uncertain','review','superseded') OR p.due_at IS NOT NULL)
     UNION ALL

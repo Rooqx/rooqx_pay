@@ -1,6 +1,6 @@
-# Slice 3 engineering verification · Task 034 / RQXP-3J · Correction 02
+# Slice 3 engineering verification · Task 034 / RQXP-3J · Post-merge exit verification
 
-**23 December 2026 — candidate for independent review; exit BLOCKED, not an approval.**
+**23 December 2026 — post-merge verification on PR #25; exit BLOCKED, not an approval. Earlier revision-specific history is preserved below.**
 
 ## Immutable inputs and plan
 
@@ -233,3 +233,306 @@ Bounded mixed workload initial passing sample (`t24-f30-rerun.log`, final focuse
 ## Disposition and owners
 
 **BLOCKED for Slice 3 exit** pending exact-candidate official Docker PostgreSQL gate, independent review, remaining host and cross-rail qualification for T18–T26 (including cardless/cross-account upgrade ingress, automatic adjustment notification import where supported and representative sustained host pressure) and representative F30 capacity evidence. No unresolved financial failure is waived; positive synthetic tests do not establish full financial or provider readiness. Host/provider owners must supply qualified original-account transport and actual permission/version/capability proofs; operations owner must measure deadline/repair/arrival margins, qualify Redis if enabled and perform Task 044 physical restore. DB/privacy reviewers retain Group 23 role/epoch checks. Coordinator must recheck main and authorise any subsequent publication. Later Slice 4 controls are visible, not silently made additional Slice 3 gates. Request independent Slice 3 review of exact local delta, evidence and residual blockers; do not start Group 25.
+
+---
+
+## Post-merge exit verification · 23 December 2026
+
+**Exact integrated base:** PR #25 squash `456fe0dd3055141ea8f9147ff21f8f374ed11378`, tree `3aeb202d64333069d9c11f92919bbe4fc3d317a2` (same tree as Correction 02); eight commits since Slice 2 anchor. Branch `test/rqxp-3j-slice3-exit`. Supplied SHA-256 manifest, pack, exact tree, complete frozen chain, fsck and clean index passed. Read-only main returned the expected SHA; no open PR; historical billing branch remains. No remote mutation. Linked GitHub main-push run 51355612359 / job 158662231850 completed successfully and each of nine gate steps succeeded (`evidence/logs/main-ci.json`). PR #25 draft logs are historical, not proof that the follow-up is merged. Earlier sections retain their original revision-specific facts.
+
+**Plan and scope:** verify merged runtime unchanged; execute all integrated regressions and supplemental F19/F30/T22/T23 scenarios; report real failures rather than modifying production; verify exact report-only patch and bundle. No production code, existing assertions, migrations, manifests, CI, shared harness, tracker, or subsequent task changed. Supplemental source stays outside Git (long workload must not run in permanent CI). Coordinator decides exit separately.
+
+### Environment and recheck protocol
+
+Node 24.24.0, pnpm 11.25.0, PostgreSQL 16.16 from pinned `@embedded-postgres/linux-x64@16.16.0-beta.19` in an isolated scratch directory. `TURBO_TELEMETRY_DISABLED=1 NEXT_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1`; frozen install. Official Testcontainers PostgreSQL gate separately invoked; no working container runtime strategy locally. Native real DB fallback uses one launcher-only patch, private dynamically assigned loopback ports, non-root, test-only trust and disabled fsync; no mocked database or live provider. Redis executable unavailable; opt-in BullMQ tests skipped. The 351 tracked paths were byte-identical to PR #25 except native launcher. All 38 tracked integration files explicitly enumerated across six shards; 600 passed, three optional skipped, zero failed. Native cohort/runtime source equals final report-only candidate. Exact final-revision gate exit codes, command outputs and patch verification are in HANDOFF and raw logs.
+
+Commands: `pnpm install --frozen-lockfile`, `pnpm build`, `pnpm lint`, `pnpm architecture`, `pnpm publint`, `pnpm attw`, `pnpm test:unit`, `pnpm test:contracts`, `pnpm test:integration`. In disposable native packages/core, `node_modules/.bin/vitest run --project integration --shard=n/6 $(cat /absolute/path/native-files.txt)`; supplemental commands and environment variables are in `evidence/README.md`. Red and green histories retained; no assertion of final container pass locally.
+
+### T10–T26 integrated recheck (supersedes status, not historical evidence)
+
+| Scenario | Exact merged evidence | Disposition |
+|---|---|---|
+| T10 | rail-runtime signed early orphan/status/cron for Stripe, Paystack, Flutterwave; hooks/delivery one effect; existing billing replay controls | Local synthetic pass; live host permissions separate. |
+| T11 | lease tests closed browser/no webhook and runtime missed notification, busy 1/26/54, known unsupported stays assigned | Pass local; long outage/service measurement below. |
+| T12 | refund-reservations lost reply; Stripe exact read; Paystack duplicate POST and Flutterwave ambiguous dispatch controls | Pass local, no resend; live provider qualification separate. |
+| T13 | offline adjacent lossless IDs, exact gross and unsupported amount vectors | Unit and contract recheck; actual provider permission separate. |
+| T14 | rail-runtime scoped mismatch, settlement/inbox and C3 provenance | Pass existing local controls; exhaustive billing host mismatch remains partial. |
+| T15 | three rails signature and rotation/invalid/disabled unit fixtures | Offline pass, production secret rotation separate. |
+| T16 | rail-runtime early orphan, reversed tied replay and lost ACK; C1–C7 composed tests | Pass existing local; cardless subscription orphan routing remains unresolved (below). |
+| T17 | lost ACK, expiry, hook retry and dedupe; generated hooks in 10k sample | PG polling verified; optional Redis skips retained. |
+| T18 | distinct canceled/expired surplus invoices; exact retained capture, assigned review/no access | Pass existing domain and installed synthetic controls. |
+| T19 | reverse distinct invoice delivery, stale failure, competing captures, exact retry and receipt | Pass existing local; see scheduled historical checkpoint finding. |
+| T20 | native installed first collection, zero-money hint, paid replay/stale failure | Pass unchanged 24-test correction suite; host permission separate. |
+| T21 | cutoff, cancellation boundary, pending remote cancellation, peer ownership/expiry | Pass unchanged C6 and lifecycle cases, full live host still partial. |
+| T22 | direct prior-revision and 2024 month-end/leap/gap; new installed signed three intervals at rev1 after rev2 publish, three payments/receipts, six hooks, no cases, replay stable and current paid-through unchanged | Signed control passes; scheduled historical recovery exposes new checkpoint/admission finding below. |
+| T23 | direct cardless/prebound competition; installed prebound upgrade captures two, selects one receipt/case; new installed cardless two unbound signed candidates both failed unresolved, zero provider lookups, no payment/receipt or chosen remote binding | Direct money invariant passes; installed cardless automatic conversion **unverified/blocked**, no unsafe bind. |
+| T24 | full local cases, refund reservation and installed qualified history overlap/replay and case-specific lookup; signed unqualified dispute rejected, refund hint review | Pass local supported route and explicit unsupported route; automatic external notification import still requires qualification, no money authority from hint. Historical dispatch342 five pairs on same implementation show outside/local-first serial results; see historical evidence. |
+| T25 | combined dense five-class run below, prior deadline and 429/takeover controls | Actual local evidence, incomplete catch-up. |
+| T26 | existing four distinct status capability aliases and cron share ten-second read; four composed observe paths while dense run has held worker | Local runtime contention and exact prior HTTP alias test pass; not a four-tab browser E2E or host approval. |
+
+### New findings and remaining gaps (no code fixes authorized)
+
+**E1 — historical successful scheduled renewal remains due and an unsent re-admission advances an unresolved checkpoint (potential invoice delay, owner subscription/reconciliation).** Supplemental scheduled reproducer uses current paid coverage through tomorrow, earlier revision 1000 USD minor units and later catalog 3000. Scheduled read returns historical Jan 31–Feb 29 authoritative paid occurrence. First sweep: one receipt/payment and exact coverage unchanged, but subscriptions processed twice, healed once, unavailable once; only one qualified read; subscription records unresolved and next checkpoint +5 minutes. Distinct signed historical invoice is subsequently marked failed with generation 1 and unresolved, zero additional reader calls. Expected independent qualified hint to process, but observed failure. The signed-only control (future scheduled eligibility from start) passes the three distinct intervals and replays; it is not a fix. Source: `domain/subscriptions/recovery.ts` healed branch releases lease but preserves due schedule; `orchestration/reconciliation/subscriptions.ts` read admission and observeHint future-error branch. Proposed minimum correction for owner: distinguish historical capture/disposition from current observation resolution, schedule authoritative next observation without overwriting current coverage, avoid repeated same-resource admission after success and classify an unsent resource/account refusal as deferred, preserving retry allowance. Independent test should check original age/attempts, current coverage and separate subsequent invoice. No cash loss or extra receipt observed; risk is delayed verified billing and masked work, not proven lost money. Logs `composition-scheduled-reproducer.log` (1 failing, 1 passing); initial fixture and query mistakes retained separately.
+
+**E2 — cardless first-conversion ingress routing remains unqualified/unimplemented for unbound subscription (known residual exposed by composition).** Two approved competing orders and signed invoices for distinct remote subscription IDs leave both durable failed/unresolved, reads 0, account/remote subscription null and trial unchanged; zero new payments/receipts/cases. Existing direct cardless competition retains both captures and selects one; that does not establish installed ingress can discover unbound trial. `orchestration/reconciliation/subscriptions.ts:observeHint` resolves only by existing account+remote subscription+customer binding and retries absent mapping. To close safely, billing/host owner must provide scoped preauthorized conversion/attempt correlation and qualified original-account evidence (including cross-account cases); no invoice-only binding, no trust from hints or new live credential provisioning. Verify both real captures retained with exactly one fulfillment and explicit surplus review. This is an unresolved integration gap, not justification to relax identity checks.
+
+### F19/F30 combined 10,000-row recovery
+
+
+The independent workload is reproducible from `evidence/supplemental/slice3-exit-load.test.ts` and `summarize.py`. Seed ordinal mix 2,000 per class, generated UUIDv7, database clock, approximately hours-old due dates simulating a missed cron rather than actually waiting hours. The actual installed schema, restricted runtime connection pool and restricted cleanup worker ran the real five processors, no idle substitutions. Money = distinct original attempt (not double-counting payment aliases), created with real checkout/claim APIs and independently qualified normalized synthetic Stripe payment evidence. Inbox = distinct durable IDs: 1,998 refund notification hints intentionally lacking qualified adjustment authority (bulk post-intake fixtures from a real signed envelope, each unique event ID/digest) and two signed hot-account invoice hints. This is a deliberate review/healthy mix, not 1,998 completed refunds. Subscriptions = local trial expiries, hooks = distinct synthetic nonpurchase outbox rows plus actual generated rows, cleanup = expired diagnostic IDs. Some missing dates in inbox/money/hooks, all local trial deadlines elapsed. One unrelated active anchor subscription is excluded from the cohort. Different money accounts avoid conflating account quota with discovery pressure; a hot subscription account yields synthetic 429 read result and actual durable cooldown. No live provider HTTP, no real money. No representative merchant distribution claimed.
+
+Smoke 25 rows passed; initial 10k setup validated counts but hot candidate did not precede paused read, so cooldown assertion failed before load. Preserved setup failure. A corrected unanalysed dense run reached first window but successor deadline and slow throughput observed (19.421s held read, first window 40.931s; 10,000 initial → 9,978 due); stopped with exit 130 to bound work, private cluster root verified and removed. Final measured run performs ordinary ANALYZE on bulk seed (88.2ms), no query/index/schema change. All initial class counts exactly 2,000, total 10,000; seed 27.181s. Catch-up bound 240s (checked after current sweep; actual 246.916s), 36 sweeps including interrupted old owner and successor, 35 normal reports and one unavailable old generation. No unsupported workload substituted.
+
+Combined explicit read barrier held the old integrated sweep while four concurrent composed status observations returned busy (only one reader call on blocked attempt), expired job and its matching account/resource leases by controlled DB-clock update, stale release returned false, stale fenced commit rejected. Successor acquired and completed with no report error, original returned unavailable; held read actual 7.397s (simulated lease expiry, not 90s real wait). One actual hot read recorded rate limit and retained future account cooldown; no provider retry on hot account in later sampling, unresolved hot events remain visible. Independent client transactions and fresh checkout/return observations compete with cron; no live sends. Baseline T26 separately exercised four actual HTTP capability aliases for ten seconds; here four trusted composed observations (not token/HTTP tabs). All five classes progressed. No separate overdue dispute row was seeded in this dense cohort; overdue cases verified by existing real PG T25/T24 tests, combined overdue-case condition not independently established.
+
+**Durable ledger, exact comparable work units:** terminal or review disposition is not synonymous with financial heal; ending unresolved includes one future-dated failed inbox row not currently due. 10,000 + 42 + 322 = 847 + 9,517. All original 10,000 IDs tracked; 840 resolved/disposed (175 inbox review, 140 attempts succeeded, 175 trials expired, 175 original hooks delivered, 175 diagnostics removed); 9,160 original items remain unresolved. No disappearance counted as heal. 147 payments/receipts total (including seven independently observed fresh purchases), 175 unique invoked delivery keys, no duplicate capture or receipt or callback, zero adjustment cases. 322 generated hook rows measured by durable row delta; generated categories not individually classified in this run. No cash authority from review hints.
+
+| Class | Initial | Primary arrivals | Generated | Terminal / explicit review | Unresolved | Due at end |
+|---|---:|---:|---:|---:|---:|---:|
+| inbox | 2000 | 7 | 0 | 175 | 1832 | 1831 |
+| money | 2000 | 14 | 0 | 147 | 1867 | 1867 |
+| subscriptions | 2000 | 7 | 0 | 175 | 1832 | 1832 |
+| hooks | 2000 | 7 | 322 | 175 | 2154 | 2154 |
+| cleanup | 2000 | 7 | 0 | 175 | 1832 | 1832 |
+| **Total** | **10000** | **42** | **322** | **847** | **9517** | **9516** |
+
+**Due counts over continuing arrivals:**
+
+| Elapsed s | Inbox | Money | Subscriptions | Hooks | Cleanup | Total | Primary arrivals (cum.) | Generated hooks (cum.) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16.93 | 1990 | 1993 | 1991 | 2010 | 1991 | 9975 | 6 | 19 |
+| 54.00 | 1966 | 1974 | 1967 | 2032 | 1967 | 9906 | 12 | 65 |
+| 97.66 | 1942 | 1955 | 1943 | 2054 | 1943 | 9837 | 18 | 111 |
+| 129.31 | 1918 | 1936 | 1919 | 2076 | 1919 | 9768 | 24 | 157 |
+| 161.35 | 1894 | 1917 | 1895 | 2098 | 1895 | 9699 | 30 | 203 |
+| 193.08 | 1870 | 1898 | 1871 | 2120 | 1871 | 9630 | 36 | 249 |
+| 226.07 | 1846 | 1879 | 1847 | 2142 | 1847 | 9561 | 42 | 295 |
+| 246.19 | 1831 | 1867 | 1832 | 2154 | 1832 | 9516 | 42 | 322 |
+
+**Oldest age by class (minutes, approximate sample wall anchor; exact UTC oldestAt in JSON):**
+
+| Elapsed s | Inbox | Money | Subscriptions | Hooks | Cleanup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16.93 | 180.74 | 120.73 | 1440.3 | 120.3 | 2880.3 |
+| 54.00 | 181.35 | 121.35 | 1440.92 | 120.92 | 2880.92 |
+| 97.66 | 182.08 | 122.07 | 1441.65 | 121.64 | 2881.64 |
+| 129.31 | 182.61 | 122.59 | 1442.17 | 122.17 | 2882.17 |
+| 161.35 | 183.14 | 123.12 | 1442.71 | 122.71 | 2882.71 |
+| 193.08 | 183.67 | 123.65 | 1443.24 | 123.24 | 2883.23 |
+| 226.07 | 184.22 | 124.2 | 1443.79 | 123.78 | 2883.78 |
+| 246.19 | 184.56 | 124.53 | 1444.12 | 124.12 | 2884.12 |
+
+
+Observed terminal/disposition rate 3.430 rows/s vs primary arrival 0.170/s and generated 1.304/s. Net due decrease 484 (1.960/s); class throughput totals inbox 176 processed including one actual retry; money 140 healed via sweep (7 more via return); subscriptions 175 healed; hooks 175 healed; cleanup 175 healed. Initial hot retry: failed 1 / attempts 1; inbox pending 1,831 / attempts 0, review 175 / attempts 175. No terminal financial failures inferred from timer. No double counting of review, retry, or generated items.
+
+Sweep duration p50/p95/p99/max = 6529/8782/9814/9814 ms (36 samples); synthetic payment reader timing p50/p95/p99 0.546/0.952/1.282 ms (includes held reader, separate actual 7.397s barrier; percentiles not live HTTP). 30s runtime / 15s per admission / 1s reserve, all reported admitted work <=25; minimum observed report wall margin 20.186s (not independent proof of each start deadline). Peak sampled runtime pool 4 active / 1 waiting, locks 0 at five-sweep sampling instants (not proof of no other lock waits), RSS 254,940 KiB. End job leases live 0 / expired owner 0 / cooldown 35; 148 payment reader invocations for 147 successful payments including one stale read. Exact timing, per-window counts and provider/read pressure in `load-full.json`; all raw failure/rerun logs separately retained. Serialization retries, continuous lock-wait duration, database IOPS, exhaustive due work query plans, pending value by currency, individual latency for all fresh checkout calls, per-callback host effect durability and deployed metrics not instrumented in dense diagnostic; do not treat zero samples as zero events. Restricted procedure cleanup and PG polling verified, physical durability not tested.
+
+**F19/F30/F33 disposition:** positive overall backlog drainage across measured windows but original cohort far from complete. Hook backlog grew from 2,000 to 2,154 and oldest ages for money, subscriptions, hooks, cleanup did not converge; 175 explicit review outcomes require assigned operational follow-up, not healed refunds. This is a measured limit, not a production sizing extrapolation. Fix/qualification owners: DB/reconciliation review dense actual discovery cost/round budget (1k and sparse million samples remain historical); operations/host review admission mix, generated workload and quota without starving independent classes, demonstrate complete cohort disposition and sustained catch-up including overdue cases/hot rails, measure deployment SLO/real provider and pool metrics; Task 044 owns physical restore. Test's bounded assertion PASS means experiment/fences completed, not F19 full acceptance PASS.
+
+### Final disposition
+
+**Slice 3 exit is BLOCKED.** New E1 requires independent reproduction/triage, E2 routing and live host qualification remain, complete combined catch-up/representative sustained capacity not established, local official Docker gate blocked (merged main CI passed all nine), Redis optional qualification and physical restore separately owned. Keep all historical F01–F33, T01–T32, PRV and ECO evidence and limits above. No waiver, no self-approval. Only the coordinator may approve exit after independent review. Do not publish, merge, deploy, request credentials or start Group 25.
+
+---
+
+## Slice 3 exit correction 01 · 23 December 2026
+
+**Scope and restoration.** Group 24 Task 034 only, branch `fix/rqxp-3j-exit-01`, frozen PR #25 main `456fe0dd3055141ea8f9147ff21f8f374ed11378` (tree `3aeb202d64333069d9c11f92919bbe4fc3d317a2`). Input SHA-256 manifest, pack, eight-commit chain since Slice 2, strict fsck, previous bundle prerequisite, prior sole parent, exact full-index prior patch and prior report bytes verified; restored previous head `4122a2da40ad8b177355ea812922643d105a4f82` tree `399836c097b55d8e37041bc3296d17bc8f59dc9d` in the index while HEAD remained frozen main. Read-only GitHub main returned the exact SHA, historical billing feature branch only and no open PR; no main or competing-work drift observed. Previous report sections are historical and retained verbatim. The scope allows recovery domain, narrow reconciliation fixes, new focused tests, and this report only. No external provider access, credential request, tracker edit, CI/schema/lockfile/shared contracts change, remote write or next group.
+
+**Plan and engineering discipline.** Restore and verify the reviewed tree; reproduce E1 using the independent exact probes; correct accounting and signed invoice progress while preserving fencing and settlement; trace E2 through authorized commands and prove the blocking contract rather than infer ownership; reproduce dense discovery cost and apply only a demonstrated query fix; rerun combined capacity, all required gates, prior independent controls and T10–T26; review and package the full and incremental patches. Only one consolidated local commit is planned, as required by START.md. Existing assertions remain unchanged. Long diagnostics and independent reviewer files are outside the commit.
+
+### E1 — scheduled recovery accounting and independent invoices
+
+**Reproduction (native PostgreSQL 16.16).** The submitted historical scheduled reproducer and signed composition control plus `reviewer/natural.test.ts` and `reviewer/busy.test.ts` ran against the exact restored code before production edits: 4 failures / 3 passes. Natural: one historical paid receipt, a second admission with no transport, attempts incremented, checkpoint displaced and last error unresolved, distinct signed invoice after real 3.5s/restart failed without a second lookup. Independently held account and subscription resource leases: zero reads, attempts 0 → 1, due and error displaced. Original signed control and unbound cardless negative passed. See `evidence/logs/red.log`.
+
+**Minimum correction.** Claim and release remain customer/command scoped and database-clock/generation/owner fenced. The installed transport records pre-read refusal separately from a sent-but-unavailable response. On a successful live fenced deferral the provisional attempt increment is undone, owner/expiry released, generation remains advanced, original due timestamp and last error remain unchanged, and last-admitted time rotates selection behind other ready work without altering backlog age. Missing qualified credentials also leave due work visible with unavailable disposition; genuine provider 429 or transport failure keeps its attempt and bounded policy. The pending cancellation verification path uses the same distinction under the original command fence, preserving its due/error/attempt and actual local boundary progression; no send or cancellation inference. An urgent local boundary stays urgent; an already-admitted blocked cancellation rotates rather than monopolizing normal work. The last review also checks the lease-release return value and rolls back the domain transaction if the lease expires between the post-settlement check and release. No stale owner writes a successor's state or rolls generation back; when a job/transport loses its fence before durable refusal/cleanup, the lease and possible attempt remain conservatively uncertain until takeover, never an inferred provider failure. No network capability is introduced inside a transaction.
+
+Historical paid settlement still delegates exclusively to the settlement authority with existing immutable order, plan, scope, capture and invoice checks. If a verified historical renewal leaves an obsolete due date, use future verified paid coverage or earlier cancellation boundary (if no separate outstanding error), otherwise advance the bounded current-uncertainty checkpoint; a future existing retry/error is not overwritten. Independent signed invoices now use their own inbox checkpoint rather than the subscription's ordinary polling retry. Existing account/resource admission/cooldown, original customer/merchant, credential version, immutable invoice identity, read-only provenance, savepoint/rollback and job fences remain mandatory. No relaxation of C1–C7.
+
+**Permanent and independent regressions.** `packages/core/test/integration/slice3-exit-recovery.test.ts`: natural scheduled historical three distinct invoices and replays at normal elapsed 3.5s spacing across runtime restart; exact historical amount (1000 minor units), prior plan and half-open UTC periods, current coverage unchanged, one paid receipt per distinct invoice, replay creates no duplicate; account and resource independent peer holds preserve original due/error/attempt, strictly advance generation and rotate unrelated account; genuine 429 retains account cooldown and refuses a waiting signed hint without spending it, genuine transport failure spends an attempt, missing credential produces no read or consumed attempt, pending cancellation verification defers then completes once after spacing, insufficient request deadline defers without changing checkpoint, genuine scheduled transport error does not prevent a distinct signed invoice after normal spacing. Existing cancellation stale takeover, lock expiry rollback, lost actual COMMIT ACK, stale inbox and read-provenance controls remain unchanged. The independent natural/scheduled files contain a fixture SQL error (billing_occurrences has no amount_minor column). Unmodified final reruns reach that error **after** all three paid invoice assertions; both original busy probes pass. Separate copies in supplemental evidence correct only the projection by joining the immutable order revision, not the assertions or production schema; both corrected probes pass. Permanent regression verifies the proper projection. Raw before/after logs retained.
+
+### E2 — cardless conversion route (still blocked, safe negative)
+
+The same established qualified account, API credential, scoped customer and remote customer link were used with an actual cardless trial created through `startTrial`, permanent trial claim, two different approved subscription orders/revisions, two real local checkout sessions, two distinct proposed attempt references/invoices/remotes and exact 2000/3000 USD minor-unit provider capture facts. The trial end is explicitly adjusted to an elapsed valid local boundary in the synthetic fixture; both checkouts have valid session expiry. The legitimate preparation attempts fail independently: `claimCheckout` explicitly refuses subscription mode (`UNSUPPORTED_CAPABILITY`); `bindBillingAttempt` calls `bindBillingOccurrence`, which requires an already bound original account/remote subscription and rejects the unbound trial (`VALIDATION_ERROR`). No durable attempt, payment or grant can honestly be claimed. Matching signed hints remain failed/unresolved with zero reader calls and no paid entitlement; the elapsed trial expires deterministically without granting paid coverage. The original unbound negative remains passing.
+
+`provider_transactions` has an order/revision/session and optional occurrence but no pre-conversion scoped trial linkage. `billing_occurrences` requires the subscription/account/plan composite binding, so it cannot represent the unbound trial before settlement. `observeHint` resolves via existing account+remote subscription and scoped linked customer, not arbitrary invoice metadata. `claimCheckout` cannot legally establish the two subscription attempts; a prebound card-first flow is not a cardless conversion. Existing T23 direct cardless/prebound domain competition (sessionless verified captures; two funds retained, one receipt, one surplus case, plan winner and replay), plus installed prebound conversion, remain positive evidence, **not** proof of automatic unbound cardless ingress. The submitted legitimate fixture documents exactly where preparation fails, not a claim of two actual dispatches.
+
+**Required owner decision/design (outside correction allowlist).** Billing/host plus schema owner should authorize an immutable pre-dispatch conversion intent/attempt relation scoped by project/environment, local trial claim/subscription, approved order/revision/session, original verified merchant account and credential version, distinct provider attempt/reference and original remote checkout/intent/item where supported. Bind the provider's authenticated invoice/capture relationship to that already-authorized attempt via qualified read, exact original customer, plan, currency, amount, scope and evidence; hold reads outside transactions, generation-fence final settlement and delegate to existing trial conversion settlement which retains competing funds and picks only the receipt winner. A losing capture remains an assigned adjustment case, replay is identity-idempotent, mismatch goes to review. Unsupported rails remain explicit; no metadata, email, plan/amount, customer similarity or event-order fallback. No schema, provider contract, or public checkout change is entered here.
+
+### New demonstrated F19/F33 dense discovery cost
+
+The original and independent 240-second workloads remained far behind and hook backlog grew. The first correction workload used the same 10,000 original rows, real scoped HTTP capability aliases under a slow sweep, fixed wall-clock arrivals, 360-second budget and native PG16. It still left large unresolved work; its overdue case fixture failed due to inconsistent UUID/text SQL parameter inference (not a production failure). That failure and all raw output are retained; separate corrected supplemental source uses explicit UUID then text conversion. Four status capability alias rows are separately accounted as generated cleanup work, not original diagnostics. No arrival count is compared against processed counts that include generated hooks or review-only work.
+
+A separate full-cohort EXPLAIN ANALYZE reproduced the real flaw: correlated LATERAL payment aggregate repeatedly scanned the 2,000-row payment table once per attempt (1,333 and 2,000 payment scans across ready money lanes, and 2,000 in backlog query). Before: ready-money limit 1 **2,006.057ms**; backlog **951.295ms**. The narrow `due.ts` change groups the same project/environment pending-payment statuses by immutable attempt ID once per lane; LEFT JOIN preserves attempts with no pending payment, earliest due time and missing-date lane, independent urgent review, admission-ready eligibility, exact timestamp keyset and cap 25. No schema/index/role/settlement changes. After: ready-money limit 1 **35.235ms**; backlog **6.259ms**, one payment scan per executed lane/aggregate. Same 2,000 real checkout graphs, ordinary ANALYZE, separate isolated clusters, measured while other verification ran (not production SLO). Full JSON plans preserved. The new 48-real-checkout permanent test independently asserts exact due identities and no per-attempt payment table scans; red failed the scan-loop assertion on old discovery and green passed on grouped discovery. No throughput acceptance based solely on EXPLAIN.
+
+### Recheck and evidence
+Node 24.24.0 / pnpm 11.25.0 / PostgreSQL 16.16. Telemetry disabled; frozen lockfile. Official container gate remains **Blocked** locally (exact error: `Could not find a working container runtime strategy`). Native fallback is the supplied disposable launcher only, actual PostgreSQL and restricted roles, not Docker; no baseline test changed. Six explicitly enumerated shards (39 files) ran on final source including the final cancellation callback/expiry and scheduled-lease release fence review corrections. **611 passed, 3 skipped** (optional BullMQ; Redis executable absent). Earlier sequential runs were intentionally interrupted (130) before the exact final sharded run; raw logs retained. The final isolated exact 17 earlier controls: 17 passed; targeted final cancellation/lifecycle/C6/C7/focused rerun before the last release-return safeguard: 61 passed; final focused recovery/lifecycle rerun: 58 passed. The supplied original natural/scheduled probe SQL projection failures are recorded separately; corrected supplemental projections and new permanent regressions pass. Do not confuse merged PR #25 CI with the current unmerged correction.
+
+| Required gate | Exit | Disposition |
+|---|---:|---|
+| pnpm install --frozen-lockfile | 0 | Pass |
+| pnpm build | 0 | Pass |
+| pnpm lint | 0 | Pass |
+| pnpm architecture | 0 | Pass |
+| pnpm publint | 0 | Pass |
+| pnpm attw | 0 | Pass |
+| pnpm test:unit | 0 | Pass (648 passed) |
+| pnpm test:contracts | 0 | Pass (16 passed) |
+| pnpm test:integration | 1 | Blocked: no working container runtime |
+
+| T10–T26 | Evidence on corrected candidate | Status |
+|---|---|---|
+| T10 | rail-runtime signed early orphan, status/cron Stripe/Paystack/Flutterwave, one receipt/hook | Local pass; live host permission separate |
+| T11 | repair leases closed browser/missed event, bounded 1/26/54; actual dense missed window | Local pass; capacity below |
+| T12 | refund-reservations lost reply, same reference, no resend; rail fixtures | Local pass; provider permission separate |
+| T13 | exact integer/canonical gross and lossless/unsupported IDs, offline vectors | Unit, contract pass |
+| T14 | original scoped credential/customer/account mismatch, source provenance | Local pass; cardless host routing blocked |
+| T15 | three rail signatures, rotation, invalid/disabled fixtures | Offline pass; live rotation separate |
+| T16 | reversed tied replay, orphan, lost COMMIT ACK, independent C1/C7 | Local pass; E2 orphan route not closed |
+| T17 | hook expiry, retry, dedupe, generated outbox workload | Local PG pass; optional Redis skipped |
+| T18 | terminal subscriptions paid late invoices, retained surplus and assigned review | Local pass; qualified host separate |
+| T19 | separate scheduled genuine failure and signed invoice, historical renewal, competing captures, rollback | Local pass; E1 correction |
+| T20 | native installed first collection, paid replay and stale failure | Local pass; not evidence of unbound cardless |
+| T21 | cancellation deadline, pending command deferral, stale takeover and rollback; local cutoff | Local pass; live host separate |
+| T22 | scheduled historical Jan/Feb leap-day, Mar gap and prior revision, normal signed spacing/restart, replays | Local pass; original reviewer SQL fixture issue separately retained |
+| T23 | domain cardless/prebound competition and installed prebound; two legitimate cardless checkouts blocked before attempts | Domain/installed prebound pass; automatic unbound route blocked E2 |
+| T24 | local refunds/cases, qualified history overlap, overdue case notice; unsupported hint review | Local pass; automatic external notification qualification separate |
+| T25 | real combined 10,000-item, 25-cap, fixed arrival/catch-up, repeated throttle, stale takeover | Measured synthetic evidence below; no production SLO |
+| T26 | four genuine scoped capability HTTP aliases while slow sweep holds original resource; original 10-second alias/cron test | Local pass; not full browser E2E/live host |
+
+**Finding/control trace:** recovery.ts + subscriptions.ts → F05/F08/F09/F10/F16/F19/F30, T16/T18–T23/T25/T26, permanent E1 and unchanged lifecycle/correction/independent tests; due.ts → F19/F30/F33, T11/T25/T26, dense structural plan and existing keyset/lease tests. E2 → T20/T23 and applicable subscription PRV cells remain owner-blocked. No new ECO functionality or PRV sandbox claim; all prior F/T/PRV/ECO matrices retain historical ratings, prior slice regressions rerun through native full suite. No financial math, receipt authority, refunds/credits, schema or public SDK change.
+
+### Combined extended recovery results (F19/F30/F33)
+
+**First correction run before discovery optimization:** seed 10,000 exact, 366.415s, 40 sweeps; 951 durable cohort dispositions, 9,509 unresolved including four HTTP aliases; 9,064 originals left. Currently due 9,508; 15 healthy fresh checkout settlements, 1 actual rate limit, hook due 2,186. Overdue-case fixture error (UUID/text parameter type inference) disclosed and fixed only in supplemental source. Prior 240s runs unchanged. First run reconciliation v2 accounts for the four status aliases that the prior diagnostics-only summarizer did not track.
+
+**Extended optimized run:** exactly 10,000 initial due (2,000 each), seed 39.163s. Declared wall budget 600s, actual 600.171s, 1280 sweeps. Primary arrivals every 15s by wall clock, not sweep count, 2/3 inflow then final-third catch-up. 26 arrival ticks, 26 completed arrivals, errors []. Healthy fresh independent checkout settlements 26. Four real scoped HTTP status aliases returned 200 pending/pollAfterMs 3000 during one held read; stale release false, stale fenced commit rejected, successor acquired; exact barrier and cooldown logs. Actual repeated qualified hot-account 429 responses 9, no forced cooldown/retry advance. Overdue case retained for assigned verification, not a financial heal: {"state": "open", "deadline": "2026-12-22T21:15:11.711Z", "next_reconcile_at": "2026-12-24T21:15:13.759Z", "last_error_code": "verification_required", "notices": 1}. Missed window simulated by original historical timestamps; takeover simulated by controlled lease expiry, not actual 90-second wait. Other gate/native tests ran concurrently; latency is observed local evidence, not a production SLO. The long run loaded before the final narrowly reviewed cancellation receiver/expiry and scheduled provider settlement release-return amendments; no pending cancellation or scheduled provider renewal was exercised in the workload (local cardless expiries and signed invoice hints only). Exact final native integration and targeted recovery/cancellation reruns cover the amendments. No claim that the load process reloaded code mid-run.
+
+| Durable class | Initial | Primary arrivals | Generated | Terminal/review | Unresolved | Currently due |
+|---|---:|---:|---:|---:|---:|---:|
+| inbox | 2,000 | 26 | 0 | 1,998 | 28 | 20 |
+| moneyAttempts | 2,000 | 52 | 0 | 2,052 | 0 | 0 |
+| subscriptions | 2,000 | 26 | 0 | 2,026 | 0 | 0 |
+| hooks | 2,000 | 26 | 4,079 | 6,105 | 0 | 0 |
+| cleanupDiagnostics | 2,000 | 26 | 0 | 2,026 | 0 | 0 |
+| cleanupAliases | 0 | 0 | 4 | 4 | 0 | 0 |
+| overdueCase | 0 | 1 | 0 | 0 | 1 | 0 |
+| **Total** | **10,000** | **157** | **4,083** | **14,211** | **29** | **20** |
+
+Exact durable equation: 10,000 + 157 + 4,083 = 14,211 + 29. Original outstanding 2: {"inbox": 2, "money": 0, "subscriptions": 0, "hooks": 0, "cleanup": 0}. Distinguish review disposition from fulfilled cash; financial results below. Alias cleanup accounted separately from 2,000 original diagnostics. Normal future-retention rate-limit records are outside the due cohort. Future-dated inbox failures and open case remain durable even when not due; positive payment/receipt dedupe is not provider readiness.
+
+| Sample elapsed s | Original inbox | Original money | Original subscriptions | Original hooks | Original cleanup | All due | Primary arrivals* | Generated hooks | Hook due |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2.666 | 1990 | 1992 | 1990 | 1990 | 1990 | 9969 | 0 | 18 | 2008 |
+| 58.341 | 1740 | 1793 | 1740 | 1740 | 1740 | 9238 | 18 | 471 | 2214 |
+| 118.828 | 1416 | 1533 | 1415 | 1415 | 1415 | 8287 | 42 | 1060 | 2482 |
+| 179.425 | 1142 | 1313 | 1140 | 1140 | 1140 | 7490 | 66 | 1559 | 2710 |
+| 238.776 | 796 | 1032 | 789 | 789 | 790 | 6467 | 90 | 2195 | 2999 |
+| 295.715 | 642 | 813 | 520 | 520 | 526 | 5803 | 114 | 2687 | 3226 |
+| 353.156 | 566 | 453 | 86 | 86 | 106 | 4896 | 138 | 3485 | 3594 |
+| 367.179 | 545 | 355 | 0 | 0 | 0 | 4650 | 144 | 3694 | 3687 |
+| 423.0 | 475 | 0 | 0 | 0 | 0 | 3664 | 156 | 4079 | 3170 |
+| 478.03 | 2 | 0 | 0 | 0 | 0 | 865 | 156 | 4079 | 844 |
+| 533.553 | 2 | 0 | 0 | 0 | 0 | 20 | 156 | 4079 | 0 |
+| 588.774 | 2 | 0 | 0 | 0 | 0 | 20 | 156 | 4079 | 0 |
+| 600.097 | 2 | 0 | 0 | 0 | 0 | 20 | 156 | 4079 | 0 |
+
+*Per-window primary arrivals are the five scripted lane counts; the one overdue case is tracked independently in caseEvidence and the final ledger. Raw full checkpoint series includes exact oldestAt UTC dates, original outstanding, dispositions, cumulative arrivals, generation, pressure and cooldown observations. Approximate oldest ages (minutes) below, sampled at same wall times. Empty means no due row; age anchor is approximate, raw timestamps exact.
+
+| Elapsed s | Inbox | Money | Subscriptions | Hooks | Cleanup |
+|---:|---:|---:|---:|---:|---:|
+| 2.666 | 180.7 | 120.69 | 1440.05 | 120.05 | 2880.05 |
+| 58.341 | 181.63 | 121.57 | 1440.98 | 120.98 | 2880.98 |
+| 118.828 | 182.63 | 122.54 | 1441.99 | 121.99 | 2881.99 |
+| 179.425 | 183.64 | 123.49 | 1443.0 | 123.0 | 2883.0 |
+| 238.776 | 240.96 | 124.43 | 1443.99 | 123.99 | 2883.98 |
+| 295.715 | 241.91 | 125.34 | 1444.94 | 124.93 | 2884.93 |
+| 353.156 | 240.87 | 126.16 | 1445.89 | 125.89 | 2885.89 |
+| 367.179 | 240.1 | 126.35 | — | 6.03 | 2884.1 |
+| 423.0 | 187.7 | — | — | 5.33 | — |
+| 478.03 | 188.62 | — | — | 2.35 | — |
+| 533.553 | 189.55 | — | — | — | — |
+| 588.774 | 190.47 | — | — | — | — |
+| 600.097 | 190.65 | — | — | — | — |
+
+**Catch-up measurement:** hook due peak 3,687, final 0; original dispositions 9,998/10,000. Terminal/review rate 23.678/s, primary arrivals 0.262/s, generated rows 6.803/s, net due decrease 16.629/s. Financial aggregate {"payments": 2052, "receipts": 2052, "deliveries": 6105, "cases": 1}; duplicate groups {"receipts": 0, "captures": 0}; 6,105 unique invoked hook keys; no duplicate invocations assertion passed. End leases {"live": 0, "expired": 0, "cooldown": 1280}; class counts {"inbox": {"processed": 2007, "healed": 0, "deferred": 972, "skipped": 0}, "money": {"processed": 2027, "healed": 2026, "deferred": 0, "skipped": 0}, "subscriptions": {"processed": 2026, "healed": 2026, "deferred": 0, "skipped": 0}, "hooks": {"processed": 6105, "healed": 6105, "deferred": 0, "skipped": 0}, "cleanup": {"processed": 2030, "healed": 2030, "deferred": 0, "skipped": 0}}; outcomes {"null": 302, "unavailable": 1, "partial_failure": 977}.
+Sweep latency ms {"p50": 282, "p95": 1308, "p99": 1964, "max": 2745}; provider simulation latency ms {"p50": 0.546630859375, "p95": 0.96630859375, "p99": 1.0107421875} (not network or live provider latency, slow read held separately); peak sampled runtime pool active 4, waiting 0, sampled lock waiters 0, RSS 280260 KiB. Every reported sweep checked admission total ≤25; same transaction and request limits. Sampling does not prove absence of transient lock waits. Evidence: logs/load-final.json, logs/load-final-reconciliation.json, raw load-final.log, and exact script.
+
+**Capacity disposition:** All generated and original hook backlog drained in the measured window; 2 original items and 29 durable items remain overall. 20 items remain currently due. Actual pending retries and deliberately open review cases must remain visible and be resolved only by authoritative evidence. Continue on a representative host using the same full 10,000 graph and actual sustained arrival distribution, open review and throttling; let the genuine next checkpoints/cooldowns elapse rather than force them, repeat the same logged catch-up protocol and include per-rail provider limits. These synthetic local results do not prove an operational SLO, real provider throughput, physical restore or all host permissions.
+
+### Final disposition and remaining owners
+
+**Slice 3 exit stays OPEN / BLOCKED pending independent correction review.** E1 live refusal, scheduling, independent invoice and scope/attempt regressions corrected; dense discovery query fault reproduced and corrected; E2 requires authorized host/billing/schema linkage decision and positive installed cardless two-actual-attempt proof, not a relaxed security condition. Operations owner: representative host capacity, remaining retry/case handling, physical restore and Redis qualification if enabled. Coordinator: exact-candidate official Docker PG16 gate in a working authorized CI environment and independent sign-off. Provider/host owners: separately authorized qualification of the remaining PRV/ECO and actual rail/account capabilities. No publish, merge, deploy, new remote ref, tracker mutation, credential request or Group 25 implementation. Historical report and all earlier evidence above remain part of the same review. No self-approval.
+
+---
+
+## 24 December 2026 · Task 034 Slice 3 Exit Correction 02
+
+**Status: OPEN / BLOCKED pending independent review, E2 owner decision and official Docker PostgreSQL gate.** This focused correction retains the prior report byte-for-byte and does not alter the preceding audit dispositions. Frozen main remains `456fe0dd3055141ea8f9147ff21f8f374ed11378` (tree `3aeb202d64333069d9c11f92919bbe4fc3d317a2`); previous reviewed candidate `5c9c84d4bcc2bc517fa257f5eee9b1f85d34e132` (tree `7d2e985967c48f80b1a5c2f7154db792d175ad32`). The supplied checksums, packs, bundle prerequisites, patches, staged prior tree, and strict fsck were verified. Read-only GitHub check matched main and found no open competing PR or correction-02 branch. No remote writes.
+
+### E1b — absent optional transport before a provider read
+
+On the exact restored candidate, both supplied `recheck/absent.test.ts` checks independently failed on isolated native PostgreSQL 16.16. In a valid active due subscription with no reader, attempts 0 → 1; in a pending immediate cancellation with lookup but no cancellation verifier, attempts 1 → 2. No provider read occurred, the overdue checkpoint was replaced with a future checkpoint, and the class incorrectly reported processed=1, deferred=0, unavailable. Both failures and the initial permanent tests' failing logs are included separately in the handoff evidence.
+
+The installed callbacks now start in unsent admission state. Missing reader, missing original remote identity, or missing cancellation verifier is unavailable capability, not an attempted provider read. The existing `read` admission function clears that state immediately before invoking qualified transport; real rate limiting or actual transport failure still spends its attempt. Domain recovery preserves the unsent classification on a pre-dispatch exception or skipped invocation, retaining the original due time, error and attempts while the claimed generation and last-admitted rotation advance. Existing domain lease checks deny old release/completion; no network while transaction locks are held. The already-bounded sweep stops admitting the class after deferral, preserving cross-class progress. A valid unbound cardless trial is not provider-eligible even with an obsolete provider checkpoint; local expiry remains discoverable and executes normally. Unexpected absent identity on otherwise eligible rows remains unavailable, not healthy and not a fabricated read.
+
+Permanent regressions appended to `slice3-exit-recovery.test.ts`:
+- E1b absent reader: overdue/error retained, one deferred and unavailable, zero transport invocation, active-age preservation, actual stale lease denied, no poll for valid unbound cardless trial; its expiry still executes locally; restarting with restored transport performs one qualified original-account read and one receipt.
+- E1b absent cancellation verifier: prior lost send remains a pending command, due/error and attempts retained, generation advanced, actual prior stale reservation cannot complete or clear it, no verification invoked, independent bound resource progresses and real 429 consumes one attempt; restart restores verifier and completes with the original binding/credential, no cancellation resend.
+
+Both original supplied probes and the two new regressions passed on native PostgreSQL 16.16. Existing real 429, transport exception, missing credential, deadline, independent signed invoice, historical checkpoint, replay and fencing controls remain. No new public APIs, schema, manifests, lockfiles, provider contracts, CI, or unrelated edits. Dense discovery remains byte-identical to Correction 01.
+
+**Verification and limits.** Node 24.24.0, pnpm 11.25.0. Source-identical pre-commit runs: frozen install, build, lint/typecheck, architecture, publint, ATTW (after isolated npm cache correction), 648 unit and 16 contract tests passed. Initial ATTW environment failure is separately preserved; no manifest changes. Official `pnpm test:integration` invoked but blocked by Testcontainers: "Could not find a working container runtime strategy." No Docker or Redis binary was available. In the separate disposable native PostgreSQL 16.16 checkout, all 39 tracked integration files ran in six shards: 613 passed, 3 optional BullMQ tests skipped. All 14 private control files (26 tests, including all 17 prior independent controls, both busy cases, both absent cases, both projection-corrected files and the existing composition control) passed. Neither the native-only launcher nor the private probes are submitted in Git. See the handoff evidence for exact final revision gate logs, all independent controls and the separately measured benchmark. The final exact-candidate 10,000-original workload and ledger are kept in the returned HANDOFF.md and raw evidence, outside Git so the candidate tree itself remains fixed during measurement. No production SLO claim.
+
+**Control trace.** E1b recovery and fencing: F05/F08/F09/F10/F16/F19/F30, T16/T18–T23/T25/T26. Preserve prior F/T/PRV/ECO trace, E1–E2 and C1–C7 regressions, scope isolation, and F33 dense discovery. No new live-provider evidence or production capacity/restore claim.
+
+### E2 — owner decision remains open, denial retained
+
+The prior negative fixture remains intact. Ordinary checkout refuses subscription mode and billing binding cannot lawfully prebind an otherwise unbound trial. No fabricated attempt or invoice-derived authority.
+
+Proposed separately authorized migration/contract: immutable pre-dispatch conversion-trial link on the existing scoped attempt (or equivalent insert-only attempt-keyed relation), backed by trial claim/customer scope and the original verified merchant, API credential, exact approved order/revision/session, original remote customer, plan and immutable attempt/reference. Reuse current checkout locking, one-open-attempt-per-order, terms hashing and payment preparation, original-route/credential admission and dispatch fences. Commit the authorized intent before provider I/O. Resolve signed hints only via exact qualified original attempt/session/capture relationship, never from invoice metadata alone; reject cross-scope, mismatch and ambiguity. Recheck locks and generation at settlement, then invoke existing trial conversion/settlement authority: a single receipt/coverage winner, competing verified capture recognized as surplus and assigned to an adjustment case, idempotent replay with no duplicate send or grant. The migration, authorization/checkout/provider contract and routing boundary need billing/host/schema owner approval. See separate `evidence/E2-OWNER-DESIGN.md` for decision-ready acceptance and design. Until two real authorized synthetic attempts traverse installed recovery, one winner and one assigned losing capture are demonstrated, E2 remains open. Direct-domain and installed prebound positives are not proof of the unbound route.
+
+**Do not close Slice 3 exit or start Group 25.** Independent review of the final patch/bundle and raw evidence, official Docker PG16 gate in an appropriate environment, representative host/load and operation/restore evidence, and the E2 owning decision remain mandatory. No publish, push, merge, deploy, new remote ref, tracker edit, credential request or independent self-approval.
+
+---
+
+## 25 December 2026 · Task 034 Slice 3 Exit Correction 03
+
+**Status: OPEN / BLOCKED pending independent review, E2 owner decision and official Docker PostgreSQL gate.** This dated section preserves all preceding text and historical evidence. Frozen main is `456fe0dd3055141ea8f9147ff21f8f374ed11378` (tree `3aeb202d64333069d9c11f92919bbe4fc3d317a2`); Correction 02 was `f58215ce9b629dde1d9f541028be80c7332bdc22` (tree `0eb1eff429516ea8197625c25b1fe53e57b748dc`). Both input manifests, previous bundle/patch and tree identities passed; read-only GitHub comparison reported main identical to frozen base.
+
+### E1c — missing-date diagnosis is not recovered work
+
+The supplied four independent checks were run unchanged before any edit using isolated native PostgreSQL 16.16 and restricted application/cleanup roles. Two passed; the missing-date and partial-interval checks failed. The already diagnosed absent-reader row reported 24 then 25 false heals, advanced generation to 49, and reset the ten-minute overdue checkpoint. The partial-interval row outranked an unrelated due cardless trial despite being unable to perform its purported expiry. No transport, attempts, payment or purchase receipt resulted.
+
+- A local missing-date diagnosis now records the marker once, initializes only an absent deadline from the existing discovery fallback (capped by database time), and retains any existing checkpoint byte-for-byte and error, notably a provider cooldown. A repeat does not write these fields. Diagnosis is not a payment, a verified provider fact, or a healed row. A first diagnosis with no due read is recorded as pending, and an unsent claim defers without spending a provider attempt; the existing fence and last-admitted rotation remain.
+- An elapsed end alone is insufficient to make trial expiry, nonrenewing paid expiry or grace expiry actionable: discovery requires a complete ordered interval. First-time malformed interval diagnosis is separately visible in the normal discovery lanes; cancellation, revocation and receipt-backed available promotion retain urgent local eligibility. The original checkpoint remains the provider backlog age, not the time of the last check. No change to the runner, 25-admission quota, transport or provider contracts.
+- The unchanged four reviewer checks passed again on final source (two old passing controls, two corrected assertions). With an absent reader and ten-minute overdue diagnosed subscription, each sweep reported zero processed/healed, one deferred, unavailable, zero reads, no attempt spent, increasing overdue age and a single generation advance. With partial coverage, the due cardless peer expired in sweep one; the malformed subscription remained outstanding and unhealed.
+- Five permanent E1c regression cases cover first diagnosis and repeated diagnosis (including exact stored deadline, missing-date access denial, restarted worker, stale owner denial, eventual qualified read and one receipt), incomplete nonrenewing and auto-renewing paid intervals with an unrelated due local trial, and first diagnosis during a real cooldown followed by a genuine provider 429. All five passed alongside the four private probes. Existing E1, E1b, E2 safe denial and other controls remain unmodified.
+
+Control trace: F05/F08/F09/F10/F16/F19/F30; T18–T23/T25/T26. The entitlement evaluator remains fail-closed on incomplete dates. The entitlement read's separate repair-scheduling path was not modified; this correction concerns recovery discovery and boundary processing, not all caller-side repair scheduling. No schema, public SDK, checkout, settlement, shared quota, provider or CI changes. The date diagnosis marker is internal to the subscription domain.
+
+### Verification handoff and remaining owners
+
+Node 24.24.0; pnpm 11.25.0. Writer evidence for the current exact source, frozen install, workspace build/lint/architecture/packaging, unit, contracts, official integration, separate native PostgreSQL suites, all prior private controls and the supplemental 10,000-original 600-second workload is in the returned review ZIP (`HANDOFF.md` and `evidence/`). Only native test launcher and private test sources are different in the disposable test copy; neither is committed. The workload uses the prior unchanged synthetic fixture, 15-second primary arrival cadence, 600-second wall window, unchanged quota and a separate extended sweep ceiling; report observed counts, not a production service-level claim. Docker was not installed here; no official container pass is asserted. No live-provider capability, physical durability, production capacity, or independent sign-off claim.
+
+E2 remains separately owned; the two approved but unbound trial sessions must deny before any attempt is fabricated. The immutable trial-to-attempt authority design in `evidence/E2-OWNER-DESIGN.md` is unchanged, not implemented or approved here. The coordinator owns independent verification of the portable bundle, full and incremental patches, and official Docker PG16 gate. Operations owns representative host capacity, restore and Redis qualification if enabled; provider/host owners retain actual rail, permissions and E2 obligations. Do not publish, push, merge, deploy, edit tracker or open Group 25.
+
+---
+
+## 25 December 2026 · Task 034 Slice 3 Exit Correction 04
+
+**Status: OPEN / BLOCKED pending independent review, E2 owner decision and official Docker PostgreSQL gate.** Correction 03's E1c fix was independently confirmed. This incremental correction addresses E1d only; all preceding report text and historical audit dispositions are preserved. Frozen main and sole parent remains `456fe0dd3055141ea8f9147ff21f8f374ed11378` (tree `3aeb202d64333069d9c11f92919bbe4fc3d317a2`), previous head `18bad4c4c8229283cfaee37006a4dfd935a2e376` (tree `65cd1d2e6c47876e8bdd1fd924edd814601a9298`). Both supplied manifests and the prior bundle/patch verified; read-only GitHub comparison reported main unchanged.
+
+### E1d — access checks must not accelerate recovery
+
+On the exact prior source, the two supplied private fixture files ran on disposable native PostgreSQL 16.16 with restricted runtime and cleanup roles. The two no-entitlement-read controls passed; the three check/list scenarios failed. Missing paid dates already marked for recovery caused `check` or `list` to replace the scheduled five-minute retry (real simulated one-second 429) or the 24-hour post-72h verification follow-up with database decision time and replace `rate_limited` / `verification_required` with `missing_dates`. Following the normal transport admission gap and restart, the worker made a second premature read; in the escalation case it appended a second review audit. No new payment, receipt, access grant or live provider activity resulted. No provider minimum-gap bypass was demonstrated.
+
+A first missing-date discovery on a clean subscription may still advance an ordinary coverage boundary; an existing failure category, renewal repair marker or lease distinguishes already-diagnosed/owned work. Entitlement resolution now leaves existing recovery deadlines, errors and lease/attempt/generation metadata untouched. If genuinely unscheduled, it initializes the checkpoint at the earlier existing discovery fallback or decision instant (without replacing a non-null error). An earlier explicit overdue checkpoint is preserved in SQL at full PostgreSQL timestamp precision. The local access decision and serializable snapshot/customer locking are unchanged; malformed intervals continue to deny access. No provider or financial effect is inferred from incomplete evidence.
+
+- All five exact unchanged private probes passed after the fix: the three affected scenarios retain the original checkpoint, failure category, attempts and generation, with one qualified provider read rather than two; the escalated scenario retains exactly one review audit.
+- Five permanent focused cases cover first discovery with an ordinary future paid or trial boundary, null/overdue timestamps (including microseconds), error/lease preservation, repeated check and list, actual simulated 429 and 72h escalation through restart. The two installed tests prove no extra read or review audit before due, and one legitimate read when a controlled synthetic checkpoint becomes due after the real transport gap. No sends, payments, receipts, deliveries or grants from entitlement checks.
+- E1c boundary diagnosis, due age and peer progress; E1/E1b transport fences and cancellation; E2 safe denial; lifecycle, recovery, runner, quota, schema, settlement and public SDK remain unchanged. No E2 implementation.
+
+Control trace: RFC-001 F08/F09/F10, RFC-004 F19 and F30 health reporting; T20/T21 and earlier F/T/PRV/ECO trace. Node 24.24.0, pnpm 11.25.0. Exact-candidate frozen install, build, lint, architecture, packaging, unit/contracts, official Testcontainers attempt, native full suite and 30 prior controls are separately documented in the private return ZIP's HANDOFF.md and evidence. Docker availability is recorded separately; native PostgreSQL uses a disposable test-only launcher with fsync disabled, not submitted in Git. Correction 03's 600-second workload evidence is retained and explicitly attributed to its prior revision; it is not new capacity or live-provider proof for Correction 04.
+
+E2 remains separately owned: require a trusted immutable pre-dispatch trial-to-authorized-attempt link and original merchant/customer and terms, two authorized attempts through installed recovery, one winning receipt, one assigned losing capture and stable replay; do not infer authority from invoice metadata. The unchanged E2 design is included for owner review. Coordinator owns independent correction verification and the official Docker PG16 gate. Operations/provider/host owners retain representative capacity, restored service, physical restore/Redis and authorized rail obligations. Do not publish, push, merge, deploy, edit tracker, or start Group 25.

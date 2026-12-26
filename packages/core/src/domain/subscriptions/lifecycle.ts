@@ -455,6 +455,20 @@ export async function recordSubscriptionLifecycleState(
   return { applied, state: nextState };
 }
 
+// The diagnosis is not a provider result. Preserve the existing retry deadline
+// and error (including a real throttle); initialize only an absent deadline to
+// its discovery fallback, not to a fresh timestamp on every visit.
+async function markMissingDates(tx: CheckoutTx, sub: Subscription, now: Date): Promise<boolean> {
+  if (sub.renewal_state === "missing_dates") return false;
+  const fallback = sub.state === "trialing" ? sub.trial_end : sub.paid_through;
+  await tx.db.updateTable("subscriptions").set({
+    renewal_state: "missing_dates",
+    ...(sub.last_error_code === null ? { last_error_code: "missing_dates" } : {}),
+    ...(sub.next_reconcile_at === null ? { next_reconcile_at: new Date(Math.min((fallback ?? sub.created_at).getTime(), now.getTime())) } : {}),
+  }).where("id", "=", sub.id).execute();
+  return true;
+}
+
 /**
  * Enforces deterministic local boundary transitions at database time: missing dates enter repair,
  * scheduled cancellations become terminal canceled (releasing the slot without resetting trial claims),
@@ -467,7 +481,7 @@ export async function expireSubscriptionAtBoundary(
   subscriptionId: string,
   correlationId: string,
   destination?: string,
-): Promise<{ outcome: "none" | "missing_dates" | "canceled" | "expired" | "grace_expired" | "promoted"; needsRepair: boolean }> {
+): Promise<{ outcome: "none" | "missing_dates" | "canceled" | "expired" | "grace_expired" | "promoted"; needsRepair: boolean; diagnosed?: boolean }> {
   assertUuidV7(correlationId);
   if (destination !== undefined) opaqueIdentity(destination);
   await lockCustomer(tx, owner);
@@ -507,8 +521,8 @@ export async function expireSubscriptionAtBoundary(
 
   if (sub.state === "trialing") {
     if (!sub.trial_start || !sub.trial_end || sub.trial_start >= sub.trial_end) {
-      await tx.db.updateTable("subscriptions").set({ renewal_state: "missing_dates", last_error_code: "missing_dates", next_reconcile_at: now }).where("id", "=", sub.id).execute();
-      return { outcome: "missing_dates", needsRepair: true };
+      const diagnosed = await markMissingDates(tx, sub, now);
+      return { outcome: "missing_dates", needsRepair: true, diagnosed };
     }
     if (sub.trial_end <= now && sub.remote_id === null) {
       await tx.db.updateTable("subscriptions").set({ state: "expired", auto_renew: false, next_reconcile_at: null }).where("id", "=", sub.id).execute();
@@ -554,8 +568,8 @@ export async function expireSubscriptionAtBoundary(
       }
     }
     if (!current.paid_from || !current.paid_through || current.paid_from >= current.paid_through) {
-      await tx.db.updateTable("subscriptions").set({ renewal_state: "missing_dates", last_error_code: "missing_dates", next_reconcile_at: now }).where("id", "=", current.id).execute();
-      return { outcome: "missing_dates", needsRepair: true };
+      const diagnosed = await markMissingDates(tx, current, now);
+      return { outcome: "missing_dates", needsRepair: true, diagnosed };
     }
     if (current.state === "active" && now >= current.paid_through && !current.auto_renew) {
       await tx.db.updateTable("subscriptions").set({ state: "expired", next_reconcile_at: null }).where("id", "=", current.id).execute();

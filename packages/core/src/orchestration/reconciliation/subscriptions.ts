@@ -41,7 +41,7 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
       const disposition:{gap:"unavailable"|"rate_limited"|null}={gap:null};
       let credential: {binding: MerchantBinding; version: number} | undefined;
       const leases: RepairLease[] = [];
-      let cooldown = 0, abandon=false, readFinished=false;
+      let cooldown = 0, abandon=false, readFinished=false, admissionDeferred=false;
       const commit: WorkContext["commit"] = work => withFence(db, [c.job, ...leases], async tx => {
         if (c.signal.aborted || Date.now() >= c.deadline) throw new RooqxError("OUTCOME_UNKNOWN");
         if (credential && await currentCredential(tx, credential.binding) !== credential.version) throw new RooqxError("OUTCOME_UNKNOWN");
@@ -62,6 +62,7 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
         disposition.gap="rate_limited";cooldown=ms;return true;
       }
       async function read<T>(accountId:string,remoteId:string,fn:(budget:ReadBudget)=>Promise<T>):Promise<T|undefined> {
+        admissionDeferred=true;
         if(leases.length || c.signal.aborted || Date.now()>=c.deadline-1000) return;
         const qualified=await commit(async tx=>{
           const row=await tx.db.selectFrom("merchant_provider_accounts").select(["provider","merchant_ref"])
@@ -71,7 +72,8 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
           const version=await currentCredential(tx,binding);
           if(version!==undefined) return {binding,version};
         });
-        if(!qualified || c.signal.aborted || Date.now()>=c.deadline-1000) return;
+        if(!qualified) {disposition.gap="unavailable";return;} // No authorized transport exists; retain the due work.
+        if(c.signal.aborted || Date.now()>=c.deadline-1000) return;
         const ttl=Math.max(1,c.deadline-Date.now()+1000);
         const account=await acquireLease(db,scope,resourceKey(accountId,"account",""),ttl,observationAdmissionGapMs.account);
         if(!account) return;
@@ -85,6 +87,7 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
         const deadline=c.deadline-1000;
         if(Date.now()>=deadline) return;
         const signal=AbortSignal.any([c.signal,AbortSignal.timeout(Math.max(1,deadline-Date.now()))]);
+        admissionDeferred=false;
         try {
           const result=structuredClone(await awaitCancellation(fn({binding:{...qualified.binding},credentialVersion:qualified.version,deadline,signal}),signal));
           if(signal.aborted||Date.now()>=deadline){abandon=true;return;}
@@ -97,10 +100,15 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
       }
       try {
         const services:SubscriptionRecoveryServices={
+          admissionDeferred:()=>admissionDeferred,
           async lookup(target){
+            // No configured transport or original remote identity means no provider
+            // attempt. Keep the claimed work due and surface the capability gap.
+            admissionDeferred=true;
             if(!reader||!target.accountId||!target.remoteSubscriptionId) return unavailable();
             const outcome=await read(target.accountId,target.remoteSubscriptionId,budget=>reader.lookup({...budget,
               subscriptionId:target.subscriptionId,remoteSubscriptionId:target.remoteSubscriptionId!}));
+            if(admissionDeferred) return unavailable();
             if(outcome?.kind==="renewal"){
               const b=outcome.evidence.billing.binding;
               if(!credential || !sameBinding(b,credential.binding) || outcome.evidence.billing.remoteSubscriptionId!==target.remoteSubscriptionId ||
@@ -115,8 +123,12 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
             return unavailable();
           },
           cancellation:{async verify(target:CancellationTarget){
+            // The optional verifier is independent of ordinary lookup capability.
+            // A lost send reply stays due until a qualified read is actually admitted.
+            admissionDeferred=true;
             if(!reader?.verifyCancellation){unavailable();return null;}
             const outcome=await read(target.accountId,target.remoteSubscriptionId,budget=>reader.verifyCancellation!({...budget,target}));
+            if(admissionDeferred){unavailable();return null;}
             if(!outcome){unavailable();return null;}
             if(outcome.kind==="still_active" && outcome.retryAfterMs!==undefined) {
               if(!rateLimit(outcome.retryAfterMs)){unavailable();return null;}
@@ -159,7 +171,9 @@ export function createSubscriptionProcessor(db: RepairDb, input: RepairScope, po
       if(hint.ids.customer && hint.ids.customer!==row.remote_customer) return dispose("review");
       if((row.state==="canceled"||row.state==="expired")&&!hint.ids.invoice) return dispose("review");
       if(row.lease_until && row.lease_until>target.now) return "busy";
-      if(row.last_error_code && row.next_reconcile_at && row.next_reconcile_at>target.now) return dispose("retry");
+      // A distinct invoice has its own inbox checkpoint. The shared account/resource
+      // admission guard still enforces genuine provider throttling for every hint.
+      if(!hint.ids.invoice && row.last_error_code && row.next_reconcile_at && row.next_reconcile_at>target.now) return dispose("retry");
       const owner={...scope,customerId:row.customer_id};
       let completion:Completion|"stale"="retry", admissionDeferred=false;
       // Hints have their own inbox checkpoint; never force the scheduled subscription due.

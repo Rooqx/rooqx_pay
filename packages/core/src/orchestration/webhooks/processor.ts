@@ -1,3 +1,4 @@
+import { applyConversionRead,graphMatchesHint,type ConversionAction } from "../reconciliation/conversion";
 import { originalRoute } from "../../domain/payments/route";
 import { historicalPaymentBinding } from "../../domain/customers";
 import { createHash } from "node:crypto";
@@ -14,6 +15,7 @@ import { claimInbox, completeInbox, completeInboxTx, releaseUnsentInbox, type Co
  */
 export type Reconciliation =
   | { kind: "retry" | "review" | "ignored" }
+  | ConversionAction
   | { kind: "payment"; proof: Observation; expected: ObservationExpectation; target: ObservationTarget;
       fact: VerifiedObservation; policy: SettlementPolicy }
   | { kind: "refund"; proof: Observation; expected: ObservationExpectation; target: RefundScope;
@@ -36,6 +38,7 @@ function digest(parts: readonly string[]): string {
 
 /** Apply a verified read through the existing coordinators, not a second financial write path. */
 async function apply(tx: InboxTx, claim: InboxRow, envelope: InboxEnvelope, action: CoordinatedReconciliation): Promise<Completion> {
+  if(action.kind==="conversion") return envelope.hints.some(h=>(h.resource==="payment"||h.resource==="subscription")&&graphMatchesHint(action.graph,h))?applyConversionRead(tx,claim,action):"review";
   if(action.kind==="subscription") return envelope.hints[0]?.resource==="subscription"?action.apply(tx):"review";
   if (action.kind !== "payment" && action.kind !== "refund") return action.kind;
   const { proof, expected, target, fact } = action;
