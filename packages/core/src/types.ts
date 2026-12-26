@@ -108,3 +108,154 @@ export type RooqxErrorCode = keyof SafeErrorByCode;
  */
 export type SafeError<TCode extends RooqxErrorCode = RooqxErrorCode> =
   SafeErrorByCode[TCode];
+
+/** Exact whole minor units; the currency table admits only these ISO codes. */
+export type Currency = "EUR"|"GBP"|"GHS"|"ISK"|"JPY"|"KES"|"KWD"|"NGN"|"UGX"|"USD"|"XOF"|"ZAR";
+export type CustomerSource = { customerId:string; customer?:never } |
+  { customerId?:never; customer:{externalId:string; email:string} };
+export interface CommandIdentity { idempotencyKey?:string; idempotencyHeader?:string }
+export interface OrderLine {
+  lineId:string; sku?:string; productRef?:string; quantity:number;
+  unitAmountMinor:number; discountMinor:number; taxMinor:number;
+}
+export interface SimpleOrderReference {
+  reference:string; revision:number; reservationExpiresAt?:Date;
+  lineItems?:never; shippingMinor?:never; shippingTaxMinor?:never;
+}
+export type OrderReference = SimpleOrderReference |
+  {reference:string;revision:number;reservationExpiresAt?:Date;lineItems:readonly OrderLine[];shippingMinor:number;shippingTaxMinor:number};
+type CheckoutCommon = CustomerSource & CommandIdentity & {
+  provider?:ProviderId; presentation?:"hosted_page"|"redirect"|"custom";
+  successUrl:string; cancelUrl:string; metadata?:Readonly<{correlationId?:string}>;
+};
+export type CheckoutInput = CheckoutCommon & (
+  | {mode:"payment"; order:OrderReference; amountMinor:number; currency:Currency; features?:readonly string[]; packId?:never; creditAmount?:never; planId?:never; trialDays?:never}
+  | {mode:"credits"; order:SimpleOrderReference; features?:never; packId:string; amountMinor?:never; currency?:never; creditAmount?:never; planId?:never; trialDays?:never}
+  | {mode:"credits"; order:SimpleOrderReference; features?:never; packId?:never; amountMinor:number; currency:Currency; creditAmount:number; planId?:never; trialDays?:never}
+  | {mode:"subscription"; order:SimpleOrderReference; features?:never; planId:string; trialDays?:number; packId?:never; amountMinor?:never; currency?:never; creditAmount?:never}
+);
+export interface CheckoutCreated {
+  sessionId:string; checkoutUrl:string; provider:ProviderId;
+  /** Merchant order reference; a provider attempt reference is assigned at protected start. */
+  reference:string;
+}
+export interface Receipt {
+  id:string; projectId:string; environment:Environment; customerId:string;
+  orderReference:string; orderRevision:number; paymentId:string; amountMinor:number; currency:Currency;
+  issuedAt:Date;
+}
+export type SessionInput = {customerId:string; sessionId:string; orderReference:string; orderRevision:number};
+export interface CheckoutSession {
+  sessionId:string; state:"pending"|"completed"|"expired"|"cancelled"; receipt:Receipt|null;
+}
+export interface CustomerInput {customerId:string}
+export type CreditMutation = CustomerInput & CommandIdentity & {units:number; reason:string};
+export type CreditGrant = CreditMutation & {expiresAt?:Date};
+export interface CreditBalance {available:number; expired:number; held:number}
+export interface CreditEntry {groupId:string; sequence:string; units:number; reason:string; kind:string; at:Date}
+export interface PageInput {cursor?:string; limit?:number}
+export interface Page<T> {items:readonly T[]; nextCursor:string|null}
+export type TrialStartInput = CustomerInput & CommandIdentity & {planId:string} &
+  ({days:number; end?:never}|{end:Date; days?:never}|{days?:never;end?:never});
+export type SubscriptionInput = CustomerInput & {subscriptionId:string};
+export type TrialExtensionInput = SubscriptionInput & CommandIdentity & {end:Date;reason:string};
+export type CancelInput = SubscriptionInput & CommandIdentity & {reason:string; mode?:"period_end"|"immediate"};
+export interface Subscription {
+  subscriptionId:string; state:"incomplete"|"trialing"|"active"|"past_due"|"paused"|"canceled"|"expired";
+  planKey:string; hasAccess:boolean; autoRenew:boolean; trialEnd:Date|null; paidThrough:Date|null; cancelAt:Date|null;
+  coverageKind:"paid"|"grace"|"trial"|"none";
+}
+export type RefundInput = CustomerInput & CommandIdentity & {
+  paymentId:string; reason:string; amountMinor?:number; revokeCredits?:boolean;
+} & ({items?:never;shippingMinor?:never;shippingTaxMinor?:never}|
+ {items:readonly {lineId:string;quantity:number}[];shippingMinor?:number;shippingTaxMinor?:number});
+export interface RefundResult {
+  id:string; paymentId:string; amountMinor:number; currency:Currency;
+  status:"pending"|"sending"|"processing"|"uncertain"|"needs_attention"|"succeeded"|"failed"|"reversed";
+}
+export interface PlanConfig {
+  amountMinor:number; currency:Currency; interval:"day"|"week"|"month"|"year"; entitlements:readonly string[]; trialDays?:number;
+}
+export interface PackConfig {
+  amountMinor:number; currency:Currency; creditAmount:number; expiresInDays?:number; reversalPolicy?:"proportional"|"retain";
+}
+/** Previously verified account in the installed database, not a client-selectable credential. */
+export interface ProviderAccount {provider:ProviderId; accountId:string; merchantRef:string}
+export interface AuthorityRequest {
+  operation:string; projectId:string; environment:Environment; identity:Readonly<CustomerSource>;
+  /** Validated request snapshot. The server must compare it to authorized persisted business intent. */
+  intent:unknown;
+}
+export interface AuthorityResult {actorId:string; projectId:string; environment:Environment; identity:CustomerSource}
+/** Host-only configuration. No SDK method or callback belongs in a browser bundle. */
+export interface PayConfig {
+  environment:Environment; deployment?:"local"|"deployed"; database?:string|{query(...args:never[]):unknown;connect():unknown};
+  schema?:string; referencePrefix?:string; appOrigin?:string; allowedDestinations?:readonly string[];
+  projectId:string;
+  /** Verify authenticated ownership and exact business terms on every call, including retries. */
+  authorize(request:AuthorityRequest):Promise<AuthorityResult|null>|AuthorityResult|null;
+  /** Server lookup confirms the exact external identity and contact; email alone is never identity. */
+  resolveCustomer?(externalId:string):Promise<{externalId:string;email:string}|null>|{externalId:string;email:string}|null;
+  providers?:readonly ProviderAccount[];
+  /** Configured qualified adapter from a provider subpath; only raw verified intake is mounted.
+   * The host must enforce distributed admission and bind it to the registered account. */
+  webhooks?:readonly {provider:ProviderId;adapter:object;admit(request:Request):Promise<boolean>}[];
+  routing?:{byCurrency?:Partial<Record<Currency,ProviderId>>;fallback?:ProviderId};
+  plans?:Readonly<Record<string,PlanConfig>>;
+  /** Pin each eligible plan to the verified installed immutable revision, not the latest row. */
+  planRevisions?:Readonly<Record<string,string>>; packs?:Readonly<Record<string,PackConfig>>;
+  vault?:{enabled:boolean}; security?:{checkoutSigningKey?:string|Uint8Array;tempDataEncryptionKey?:string|Uint8Array};
+  cron?:{enabled:boolean}; vercelCron?:{enabled:boolean};
+  admin?:{mode:"disabled"}|{mode:"embedded";authorize(request:unknown):unknown};
+  checkout?:{pullVerifyOnStatus?:boolean};
+  /** Dedicated, independent, 32-byte status admission key and trusted socket/proxy address. */
+  status?:{rateKey:Uint8Array;clientIp(request:Request):string};
+  hooks?:{onPaymentSucceeded?(receipt:Receipt):Promise<void>|void};
+  /** Deployment must supply current installed privacy readiness, not an unverified restored scope. */
+  privacy:{installationId:string;readinessNonce:string};
+}
+export type HttpHandler = (request:Request)=>Promise<Response>;
+/** The Hono host supplies its own installed router; no framework runtime is bundled. */
+export interface HonoMount {on(methods:string[],path:string,handler:(context:{req:{raw:Request}})=>Promise<Response>):unknown}
+export interface Pay {
+  checkout:{
+    /** Prepare one authorized order revision. No charge occurs until protected start. */
+    create(input:CheckoutInput):Promise<CheckoutCreated>;
+    /** A server-only, ownership-checked receipt read; never use browser status to fulfill. */
+    getSession(input:SessionInput):Promise<CheckoutSession>;
+  };
+  credits:{
+    /** Grant positive non-purchase units once per command; core alone grants purchased units. */
+    grant(input:CreditGrant):Promise<{groupId:string}>;
+    /** Deduct atomically; insufficient funds reject without a partial debit. */
+    deduct(input:CreditMutation):Promise<{groupId:string}>;
+    getBalance(customerId:string):Promise<CreditBalance>;
+    getHistory(input:CustomerInput & PageInput):Promise<Page<CreditEntry>>;
+  };
+  subscriptions:{
+    startTrial(input:TrialStartInput):Promise<{subscriptionId:string}>;
+    extendTrial(input:TrialExtensionInput):Promise<{status:"pending"|"completed"|"review"}>;
+    get(input:SubscriptionInput):Promise<Subscription>;
+    list(input:CustomerInput & PageInput):Promise<Page<Subscription>>;
+    cancel(input:CancelInput):Promise<{status:"pending"|"completed"|"review"}>;
+  };
+  entitlements:{
+    check(customerId:string,featureKey:string):Promise<boolean>;
+    list(customerId:string):Promise<{features:readonly string[];spendableCredits:number}>;
+  };
+  refunds:{
+    /** Reserve exact refundable capacity; pending does not mean provider success. */
+    create(input:RefundInput):Promise<RefundResult>;
+    get(input:CustomerInput & {paymentId:string;refundId:string}):Promise<RefundResult>;
+    list(input:CustomerInput & {paymentId:string} & PageInput):Promise<Page<RefundResult>>;
+  };
+  nextHandler():Record<"GET"|"POST"|"PATCH"|"DELETE",HttpHandler>;
+  honoHandler<T extends HonoMount>(app:T):T;
+  nodeHandler():(req:unknown,res:unknown,next?:()=>void)=>void;
+  /** Separate scheduled GET endpoint; never alias the protected POST route. */
+  scheduledHandler():HttpHandler;
+  /** Poll committed SDK receipt deliveries only; host must atomically deduplicate by receipt ID. */
+  deliverHooks(signal?:AbortSignal):Promise<{delivered:number;failed:number;deadLetter:number}>;
+  /** Idempotent shutdown; an injected pool remains the host's responsibility. */
+  close():Promise<void>;
+}

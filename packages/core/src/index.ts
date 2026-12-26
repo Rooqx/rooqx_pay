@@ -1,2 +1,2 @@
-export { createPay } from "./interfaces/sdk/index";
-export type { Environment, ProviderId } from "./types";
+export { createPay } from "./interfaces/sdk/public.js";
+export type * from "./types";
