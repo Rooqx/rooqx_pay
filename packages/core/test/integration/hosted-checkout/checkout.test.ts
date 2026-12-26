@@ -1,5 +1,5 @@
 import { afterAll,beforeAll,expect,test } from "vitest";
-import { Pool } from "pg";
+import { Pool,type PoolClient,type PoolConfig } from "pg";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { createPay } from "../../../src";
@@ -65,15 +65,60 @@ const withApproval:CheckoutStartBinding["withApproval"]=async(lookup,use)=>{
     await client.query("COMMIT");
   }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
 };
+// pg-pool 3.14.0 unlists clients before client.end's callback emits
+// "remove". Pool.end() alone therefore does not certify socket closure.
+const fixturePools=new Map<Pool,{label:string;remaining:Set<PoolClient>}>();
+function fixturePool(label:string,options:PoolConfig):Pool {
+  const instance=new Pool(options);
+  const remaining=new Set<PoolClient>();
+  // Register before the first checkout; keep tracking even clients already
+  // being removed by release/idle expiry at the start of teardown.
+  fixturePools.set(instance,{label,remaining});
+  instance.on("connect",client=>remaining.add(client));
+  instance.on("remove",client=>remaining.delete(client));
+  return instance;
+}
+
+const drainTimeoutMs=10_000;
+async function endPool(instance:Pool,label:string):Promise<void> {
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    await Promise.race([
+      instance.end(),
+      new Promise<never>((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error(label+" pool end timed out")),drainTimeoutMs);
+      })
+    ]);
+  }finally{clearTimeout(timer);}
+}
+async function awaitClientCloses(instance:Pool,label:string,remaining:Set<PoolClient>):Promise<void> {
+  if(!remaining.size)return;
+  await new Promise<void>((resolve,reject)=>{
+    const timer=setTimeout(()=>{
+      instance.off("remove",check);
+      reject(new Error(label+" client close timed out: "+remaining.size+" outstanding"));
+    },drainTimeoutMs);
+    function check(){
+      if(remaining.size===0){
+        clearTimeout(timer);
+        instance.off("remove",check);
+        resolve();
+      }
+    }
+    // The lifetime listener above deletes the client before this listener runs.
+    instance.on("remove",check);
+    check();
+  });
+}
 beforeAll(async()=>{
   h=await startPostgres();await provision(h);await installConversionSchema(h,schema);
   scope.projectId=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.projects`)).rows[0]!.id;
   await h.client.query(`INSERT INTO ${schema}.privacy_scopes(project_id,environment,installation_id,readiness_nonce,ready) VALUES($1,'test',$2,$3,true)`,
     [scope.projectId,epoch.installationId,epoch.readinessNonce]);
-  pool=new Pool({connectionString:h.databaseUrl,options:`-c role=${roles.runtime}`,max:24});
+  pool=fixturePool("runtime",{connectionString:h.databaseUrl,options:`-c role=${roles.runtime}`,max:24});
   await h.client.query("CREATE DATABASE checkout_host");
   const hostUrl=new URL(h.databaseUrl);hostUrl.pathname="/checkout_host";
-  host=new Pool({connectionString:hostUrl.href,max:24});
+  host=fixturePool("host",{connectionString:hostUrl.href,max:24});
   for(const q of [
     "CREATE TABLE host_orders(reference text PRIMARY KEY,customer_id text,project_id text,environment text,revision int,amount_minor int,currency text,actor_id text NOT NULL,identity jsonb NOT NULL,approval jsonb NOT NULL,paid boolean DEFAULT false,active boolean DEFAULT true)",
     "CREATE TABLE host_receipts(id text PRIMARY KEY,reference text,payment text)",
@@ -111,8 +156,30 @@ beforeAll(async()=>{
   pay=createPay(config);
 });
 afterAll(async()=>{
-  if(server.listening)await new Promise<void>(r=>server.close(()=>r()));
-  await pay?.close();await db?.close();await pool?.end();await host?.end();await h?.stop();
+  // afterAll also runs if beforeAll only partly acquired the fixture. Do
+  // not let a failed SDK/server/pool close skip the remaining cleanup.
+  const failures:unknown[]=[];
+  async function cleanup(work:()=>Promise<unknown>){
+    try{await work();}catch(error){failures.push(error);}
+  }
+  if(server.listening)await cleanup(()=>new Promise<void>((resolve,reject)=>{
+    server.close(error=>error?reject(error):resolve());
+  }));
+  await cleanup(async()=>{await pay?.close();});
+  await cleanup(async()=>{await db?.close();});
+  for(const [instance,{label,remaining}] of fixturePools){
+    await cleanup(()=>endPool(instance,label));
+    console.log("checkout teardown after pool.end",label,"listed",instance.totalCount,"outstanding",remaining.size);
+    await cleanup(()=>awaitClientCloses(instance,label,remaining));
+  }
+  // On a drain failure we still dispose the isolated database, but fail the
+  // suite visibly rather than allowing a timeout to masquerade as a pass.
+  for(const {label,remaining} of fixturePools.values()){
+    console.log("checkout teardown before postgres stop",label,"outstanding",remaining.size);
+    await cleanup(async()=>{expect(remaining.size).toBe(0);});
+  }
+  await cleanup(async()=>{await h?.stop();});
+  if(failures.length)throw new AggregateError(failures,"Checkout fixture teardown failed");
 });
 const input=(presentation:"hosted_page"|"custom"|"redirect"="hosted_page"):CheckoutInput=>({
   customerId,mode:"payment",order:{reference:id(),revision:1,reservationExpiresAt:new Date(Date.now()+1_200_000)},
