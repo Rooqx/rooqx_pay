@@ -67,3 +67,17 @@ sending Origin:null while preventing a bearer referrer; the POST and
 provider redirect response retain no-referrer. See
 [hosted checkout](../hosted-checkout/README.md) for the browser evidence
 requirement and test-only boundaries.
+
+## Shared administration (Task 037)
+
+`/api/pay/admin/<exact-action>` is served by the same handler mounted by
+`createPay` in Node, Fetch/Next and Hono. `pay.adminHandler()` uses that
+identical request/authorization boundary for server integrations. The
+default is disabled (403 on recognized routes, 404 unknown); no dashboard
+UI, no cross-origin credentialed access. See [administration contracts](../admin/README.md)
+for modes, exact methods/inputs/outputs, strict CSRF and origin, session,
+rate-limit, command and dependency behavior. The native Node adapter only
+records actual direct socket data when the single Host and absence of
+forwarded headers permit it; it appends administration Set-Cookie to any
+existing host cookies. Proxy and Fetch hosts need independent trusted
+transport evidence for standalone mode, never raw forwarded headers.

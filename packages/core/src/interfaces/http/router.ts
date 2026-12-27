@@ -6,6 +6,7 @@ export function httpResponse(status:number,allow?:string) {
     "X-Content-Type-Options":"nosniff",...(allow?{Allow:allow}:{})}});
 }
 export interface HttpRoutes {
+  admin?:HttpHandler;
   checkout?:{show:(request:Request,token:string)=>Promise<Response>;start:(request:Request,token:string)=>Promise<Response>};
   status:(request:Request,token:string)=>Promise<Response>;
   cron:HttpHandler;
@@ -16,6 +17,7 @@ export function createHttpRouter(routes:HttpRoutes):HttpHandler {
   return async request=>{
     try {
       const path=new URL(request.url).pathname;
+      if(path.startsWith("/api/pay/admin/")&&routes.admin)return await routes.admin(request);
       if(path==="/api/pay/cron/reconcile") return request.method==="POST"?await routes.cron(request):httpResponse(405,"POST");
       // The scheduled GET is intentionally not mounted in the general catch-all.
       const status=/^\/api\/pay\/sessions\/([A-Za-z0-9_-]{43})\/status$/.exec(path);

@@ -255,6 +255,92 @@ export interface RecoveryBinding {
   projectId:string; environment:Environment; installationId:string; readinessNonce:string;
   reconcile(signal:AbortSignal):Promise<RecoverySummary>;
 }
+/** One server-enforced administration action shared by all HTTP mounts. */
+export type AdminAction = "session"|"login"|"reauthenticate"|"logout"|"revokeSessions"|
+  "customers"|"payments"|"subscriptions"|"balances"|"entitlements"|"timeline"|"backlog"|"health"|"credentials"|
+  "refund"|"cancelSubscription"|"extendTrial"|"replayHook"|"adjustCredits"|"exceptionalRefund"|
+  "retryBankDetails"|"resolveCase"|"exportData"|"validateCredential"|"replaceCredential"|"rotateCredential"|"revokeCredential";
+export type AdminRole = "viewer"|"operator"|"owner";
+/** Detached, scoped action details for the host's own authorization decision. */
+export interface AdminAuthorizationContext {
+  action:AdminAction; projectId:string; environment:Environment; input:Readonly<Record<string,unknown>>;
+}
+/** Only opaque, non-personal actor identifiers are permitted; the host verifies
+ * its own session and current policy. Unix milliseconds for recent authentication. */
+export interface AdminAuthority {
+  authorized:true; actorId?:string; role?:AdminRole;
+  permissions?:readonly AdminAction[];
+  limits?:{refundMinor?:Partial<Record<Currency,string>>;trialEndBefore?:number};
+  reauthenticatedAt?:number;
+}
+/** Trusted server transport metadata, not a parsed browser/proxy header.
+ * Only a host that has verified the socket and configured proxy chain may supply this. */
+export interface AdminNetwork {
+  clientIp:string; host:string; secure:boolean;
+}
+/** Independently verified credential metadata; no secret material or raw provider response. */
+export interface AdminCredentialEvidence {
+  projectId:string;environment:Environment;accountId:string;provider:ProviderId;merchantRef:string;
+  purpose:"api"|"signing";version:number;source:"environment"|"vault";status:"verified"|"revoked"|"unknown";
+}
+export interface AdminCredentialQuery {
+  projectId:string;environment:Environment;accountId:string;provider:ProviderId;merchantRef:string;
+  purpose:"api"|"signing";version?:number;
+}
+/** Configuration for the single server administration surface.
+ * Embedded writes require a dedicated random 32-byte CSRF key and fresh host authorization.
+ * Standalone reads ROOQX_ADMIN_SECRET from the environment; increment secretVersion on replacement.
+ * A network resolver is only needed when the framework does not supply a trusted direct Node socket. */
+export type AdminConfig = {mode:"disabled"}|{mode:"local_preview"}|
+  {mode:"embedded";authorize(request:Request,context:AdminAuthorizationContext):unknown;csrfKey?:Uint8Array;
+    credentialEvidence?(query:AdminCredentialQuery):Promise<readonly AdminCredentialEvidence[]>}|
+  {mode:"standalone";secretVersion?:number;network?(request:Request):AdminNetwork|null;
+    credentialEvidence?(query:AdminCredentialQuery):Promise<readonly AdminCredentialEvidence[]>};
+/** Integer-string amounts and bounded cursor pages are safe for JSON consumers. */
+export interface AdminPage<T> {items:T[];nextCursor:string|null}
+export interface AdminSessionView {role:AdminRole;environment:Environment;csrf:string|null;expiresAt:string|null}
+export interface AdminCommand {commandId:string;reason:"customer_request"|"duplicate"|"correction"|"operator_review"|"compromise"|"rotation"|"privacy_request"}
+/** Admin JSON requests. All IDs are opaque UUIDv7; money is exact integer minor units.
+ * No scope, actor, provider credential, destination or permission comes from these inputs. */
+export interface AdminPageInput {cursor?:string;limit?:number}
+export interface AdminCustomerPageInput extends AdminPageInput {id?:string;customerId?:string}
+export interface AdminInputMap {
+  session:Record<string,never>;login:{secret:string};reauthenticate:{secret:string};logout:Record<string,never>;revokeSessions:AdminCommand;
+  customers:AdminPageInput&{id?:string};payments:AdminCustomerPageInput;subscriptions:AdminCustomerPageInput;
+  balances:{customerId:string};entitlements:{customerId:string};
+  timeline:AdminPageInput&{customerId:string;resourceId:string;kind:"payment"|"subscription"};
+  backlog:Record<string,never>;health:Record<string,never>;credentials:AdminPageInput&{accountId?:string};
+  refund:AdminCommand&{customerId:string;paymentId:string;amountMinor:string};
+  exceptionalRefund:AdminInputMap["refund"]&{reverseUnits?:boolean};
+  cancelSubscription:AdminCommand&{customerId:string;subscriptionId:string};
+  extendTrial:AdminInputMap["cancelSubscription"]&{end:string};
+  replayHook:AdminCommand&{deliveryKey:string};
+  adjustCredits:AdminCommand&{customerId:string;direction:"up"|"down";units:string;expiresAt?:string};
+  retryBankDetails:AdminCommand&{customerId:string;paymentId:string;refundId:string};
+  resolveCase:AdminCommand&{customerId:string;paymentId:string;caseId:string;revision:string;disposition:"accepted_no_fulfillment"|"reviewed_no_change";evidenceRef:string};
+  exportData:AdminCommand&{customerId:string;requestId:string};
+  validateCredential:AdminCommand&{accountId:string;purpose:"api"|"signing";version?:number;customerId?:string;paymentId?:string};
+  replaceCredential:AdminCommand&{accountId:string;purpose:"api"|"signing";version:number};
+  rotateCredential:AdminInputMap["replaceCredential"];revokeCredential:AdminInputMap["replaceCredential"];
+}
+/** Minimal response contracts: no provider IDs, opaque bearer, personal fields or evidence payloads. */
+export interface AdminCustomerView {id:string;createdAt:string;scrubbed:boolean}
+export interface AdminPaymentView {id:string;customerId:string;amountMinor:string;currency:string;status:string;refundStatus:string;disputeStatus:string;createdAt:string;capturedAt:string|null}
+export interface AdminSubscriptionView {id:string;customerId:string;state:string;trialEnd:string|null;paidThrough:string|null;cancelAt:string|null;autoRenew:boolean;revokedAt:string|null}
+export interface AdminCredentialView {id:string;accountId:string;provider:ProviderId;purpose:string;source:"environment"|"vault";version:number;activatedAt:string|null;validUntil:string|null;revokedAt:string|null;disabled:boolean;hint:string}
+export interface AdminResultMap {
+  session:AdminSessionView;login:AdminSessionView;reauthenticate:AdminSessionView;logout:{status:"revoked"};revokeSessions:{status:"revoked"|"replayed"};
+  customers:AdminPage<AdminCustomerView>;payments:AdminPage<AdminPaymentView>;subscriptions:AdminPage<AdminSubscriptionView>;
+  balances:{available:string;expired:string;held:string};entitlements:{features:string[];capped:boolean;spendableCredits:string};
+  timeline:AdminPage<{id:string;kind:string;observedAt:string}>;backlog:{kind:string;count:number;capped:boolean}[];
+  health:{ready:true;lastSuccessfulJobAt:string|null};credentials:AdminPage<AdminCredentialView>;
+  refund:{id:string;paymentId:string;amountMinor:string;currency:string;status:string};exceptionalRefund:AdminResultMap["refund"];
+  cancelSubscription:{id:string;status:"completed"|"not_applied"};extendTrial:AdminResultMap["cancelSubscription"];
+  replayHook:AdminResultMap["cancelSubscription"];resolveCase:AdminResultMap["cancelSubscription"];
+  adjustCredits:{groupId:string;status:"completed"};
+  validateCredential:{accountId:string;purpose:"api"|"signing";version:number;source:"environment"|"vault";hint:string;status:"eligible"};
+  retryBankDetails:never;exportData:never;replaceCredential:never;rotateCredential:never;revokeCredential:never;
+}
 /** Host-only configuration. No SDK method or callback belongs in a browser bundle. */
 export interface PayConfig {
   environment:Environment; deployment?:"local"|"deployed"; database?:string|{query(...args:never[]):unknown;connect():unknown};
@@ -276,7 +362,7 @@ export interface PayConfig {
   cron?:{enabled:boolean}; vercelCron?:{enabled:boolean};
   /** Required when either scheduler is enabled; must match the exact current installation epoch. */
   recovery?:RecoveryBinding;
-  admin?:{mode:"disabled"}|{mode:"embedded";authorize(request:unknown):unknown};
+  admin?:AdminConfig;
   checkout?:{pullVerifyOnStatus?:boolean};
   /** Explicit test-only protected checkout installation. Omission disables start and presentation. */
   checkoutStart?:CheckoutStartBinding;
@@ -323,6 +409,8 @@ export interface Pay {
     get(input:CustomerInput & {paymentId:string;refundId:string}):Promise<RefundResult>;
     list(input:CustomerInput & {paymentId:string} & PageInput):Promise<Page<RefundResult>>;
   };
+  /** Same server authorization and HTTP action map as the mounted admin routes. */
+  adminHandler():HttpHandler;
   nextHandler():Record<"GET"|"POST"|"PATCH"|"DELETE",HttpHandler>;
   honoHandler<T extends HonoMount>(app:T):T;
   nodeHandler():(req:unknown,res:unknown,next?:()=>void)=>void;

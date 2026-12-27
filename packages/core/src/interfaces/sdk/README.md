@@ -190,3 +190,17 @@ purchase, conversion, and revision replacement remain disabled/unqualified.
 In all modes the host may fulfill only after authenticated getSession
 receipt or idempotent receipt hook. Neither the provider handoff nor a
 browser page/poll is payment proof.
+
+## Shared administration (Task 037)
+
+The optional `admin` config is independent of the five billing namespaces.
+Disabling it is the default; embedded mode invokes the host's own
+authorization for every action and retry, standalone mode uses independent
+session credentials, and explicit local preview is direct-loopback test-only.
+Use `pay.adminHandler()` or the existing mounted Node/Next/Hono handlers;
+there is no privileged browser method or second ledger. The full server
+contract, trusted callback shapes, role/action matrix, exact JSON and
+fail-closed dependency boundaries are in [interfaces/admin](../admin/README.md).
+Credential writes and protected export remain unavailable without their
+separately installed authorities. Synthetic-only checkout, prior scheduler
+and financial authorization behavior is retained.
