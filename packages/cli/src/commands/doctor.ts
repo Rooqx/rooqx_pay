@@ -2,7 +2,7 @@ import { guidanceCheck } from "./guidance";
 import type { Result } from "./shared";
 type Status = "pass" | "fail" | "unavailable";
 type Check = {check:string;status:Status;detail:string};
-const envValid = (value: string | undefined) => Boolean(value && !/[\x00-\x20\x7f]/.test(value) && value.length <= 512 && Buffer.byteLength(value) >= 32 && new Set(value).size >= 8);
+const cronSecretValid = (value: string) => Boolean(value && !/[\s\x00-\x1f\x7f]/.test(value) && value.length <= 512 && Buffer.byteLength(value) >= 32 && new Set(value).size >= 8);
 const canonical32 = (value: string) => {
   if (!/^[A-Za-z0-9+/]{43}=$/.test(value)) return false;
   const key = Buffer.from(value,"base64");
@@ -28,6 +28,57 @@ export function keyring(env: NodeJS.ProcessEnv): Status {
   }
   return "pass";
 }
+/** Match the public standalone constructor's canonical encoding and decoded-byte rules.
+ * This is syntax only; it does not prove random generation or installation authentication.
+ */
+function standaloneBytes(value: string): Buffer | undefined {
+  if (!cronSecretValid(value)) return undefined;
+  const encoding = /^(?:[a-f0-9]{2}){32,128}$/i.test(value)?"hex":
+    /^[A-Za-z0-9_-]{43,171}$/.test(value)?"base64url":
+    /^[A-Za-z0-9+/]{43,172}={0,2}$/.test(value)?"base64":undefined;
+  if (!encoding) return undefined;
+  const bytes = Buffer.from(value,encoding);
+  if (bytes.length < 32 || bytes.length > 128 || new Set(bytes).size < 16 ||
+      (encoding !== "hex" && bytes.toString(encoding) !== value)) {
+    bytes.fill(0);
+    return undefined;
+  }
+  return bytes;
+}
+
+function matchesKey(value: string, bytes: Buffer): boolean {
+  const raw = Buffer.from(value,"utf8");
+  try {
+    return raw.equals(bytes) || value === bytes.toString("base64") ||
+      value === bytes.toString("base64url") || value.toLowerCase() === bytes.toString("hex");
+  } finally { raw.fill(0); }
+}
+
+/** Check visible independent configuration only. Hidden host keys cannot be verified here. */
+function operatorSecretConfiguration(env: NodeJS.ProcessEnv): Status {
+  const cron = [env.RQXP_CRON_SECRET,env.CRON_SECRET].filter((s):s is string=>s!==undefined);
+  const admin = env.ROOQX_ADMIN_SECRET;
+  if (cron.length === 0 && admin === undefined) return "unavailable";
+  if (!cron.every(cronSecretValid) || new Set(cron).size !== cron.length) return "fail";
+  const bytes = admin === undefined?undefined:standaloneBytes(admin);
+  if (admin !== undefined && !bytes) return "fail";
+  try {
+    if (bytes && cron.some(value=>value===admin || matchesKey(value,bytes))) return "fail";
+    // Do not confuse differently encoded copies of the same admin/vault key with independent material.
+    // Invalid keyrings are reported by their own check rather than decoded here.
+    if (keyring(env)==="pass") {
+      const keys = env.ENCRYPTION_KEY !== undefined?[env.ENCRYPTION_KEY]:env.ENCRYPTION_KEYS!.split(",").map(entry=>entry.split(":")[1]!);
+      for (const key of keys) {
+        const vault = Buffer.from(key,"base64");
+        try {
+          if (bytes?.equals(vault) || cron.some(value=>matchesKey(value,vault))) return "fail";
+        } finally { vault.fill(0); }
+      }
+    }
+    return "pass";
+  } finally { bytes?.fill(0); }
+}
+
 function urlShape(value: string | undefined): Status {
   if (!value) return "unavailable";
   try {
@@ -58,8 +109,7 @@ export function doctor(cliRoot: string, env = process.env): Result {
   add("signing","unavailable","No installed signing-version eligibility evidence.");
   add("plan_drift","unavailable","Immutable revision and remote verification authority not exported.");
   add("admin_posture","unavailable","Generated scaffold disables admin; installed host policy cannot be inferred.");
-  const operatorSecrets = [env.RQXP_CRON_SECRET,env.CRON_SECRET,env.ROOQX_ADMIN_SECRET].filter((s):s is string=>s!==undefined);
-  add("operator_secret_configuration",operatorSecrets.length===0?"unavailable":operatorSecrets.every(envValid)&&new Set(operatorSecrets).size===operatorSecrets.length?"pass":"fail","Format and distinct values only; no authentication attempted.");
+  add("operator_secret_configuration",operatorSecretConfiguration(env),"Cron text and standalone decoded-key formats; visible operator/vault independence only. No authentication attempted.");
   add("scheduler_authentication","unavailable","Installed trusted recovery binding and authenticated routes not verified.");
   add("last_successful_run","unavailable","No exported scoped health probe for CLI.");
   add("keyring",keyring(env),"Syntax, canonical 32-byte material and distinct versions/keys only.");

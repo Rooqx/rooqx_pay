@@ -3,6 +3,7 @@ import { exists, fail, readObject, frameworks, providers, version } from "./shar
 import type { Framework, Provider, Result } from "./shared";
 import { plan, apply, summary } from "./files";
 import { guidanceCheck, guidancePlan } from "./guidance";
+import { assertNextRouteOwnership } from "./next-routes";
 
 function detect(root: string, requested: Framework | undefined): {framework: Framework; prefix:string} {
   const pkg = readObject(join(root, "package.json"));
@@ -121,6 +122,7 @@ export async function mountPay(pay: Pay, req: IncomingMessage, res: ServerRespon
 }
 `});
   }
+  if (framework === "next") assertNextRouteOwnership(root,prefix+"app",changes.filter(change=>change.path.startsWith(prefix+"app/")).map(change=>change.path));
   const guidance = guidanceCheck(cliRoot);
   if (guidance === "fail") return fail("ASSET_INVALID", "Installed guidance is invalid or incompatible. No files written.");
   const planned = [...plan(root, changes), ...(guidance === "pass" ? guidancePlan(root, cliRoot, false) : [])];

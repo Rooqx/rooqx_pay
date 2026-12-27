@@ -25,3 +25,9 @@ The installed `skill/manifest.json` must contain exactly `{"coreVersion":"<exact
 ## Verification
 
 After building from the pinned workspace lock, run `node --test packages/cli/test/packed.test.mjs` with `RQXP_TEST_STORE` set to the populated pnpm store and the same pnpm cache. The fixture uses actual tarballs, local offline overrides pinned to the lock, not workspace links. Hosted compatibility and release rehearsal remain Tasks 043 and 047.
+
+### Next route ownership and standalone diagnostics (Correction 01)
+
+Next init reserves the visible /api/pay namespace before preview or writes. Existing overlapping handlers/pages, required or optional catch-alls with any slug, alternate route extensions, grouped/parallel routes, scheduled endpoint conflicts and overlapping Pages Router entries are rejected with LOCAL_CONFLICT. It does not execute a host Next configuration or assume custom routing/interception/rewrite compatibility. Unrelated routes are preserved. Only the two exact generated paths can be reused, and their contents must still match the scaffold. Resolve ambiguous ownership yourself before retrying; no force or partial scaffold writes.
+
+Doctor keeps cron text validation separate from the standalone admin key: ROOQX_ADMIN_SECRET must encode 32–128 bytes with at least 16 distinct byte values, in canonical hex/base64url/base64 as accepted by core. Canonical encoding and diversity are necessary, not proof of entropy. Visible cron and vault copies of the same key material are rejected, including encoding-equivalent copies; hidden host bindings and actual authentication remain unavailable. Never reuse any checkout, provider, status, vault or cron key.
