@@ -1,10 +1,12 @@
 {
   "name": "@rooqx-pay/dashboard",
   "version": "0.0.0",
-  "description": "Rooqx Pay dashboard \u2014 Slice 0 scaffold",
+  "description": "Rooqx Pay embedded administration dashboard",
   "type": "module",
   "license": "MIT",
-  "sideEffects": false,
+  "sideEffects": [
+    "**/*.css"
+  ],
   "engines": {
     "node": ">=22.14.0"
   },
@@ -31,14 +33,25 @@
         "types": "./dist/standalone/index.d.cts",
         "default": "./dist/standalone/index.cjs"
       }
+    },
+    "./styles.css": {
+      "import": {
+        "types": "./dist/styles.d.ts",
+        "default": "./dist/styles.css"
+      },
+      "require": {
+        "types": "./dist/styles.d.cts",
+        "default": "./dist/styles.css"
+      }
     }
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "build": "tsup && tsup --config tsup.standalone.config.ts",
-    "lint": "tsc --noEmit"
+    "build": "tsup && tsup --config tsup.standalone.config.ts && node -e \"const f=require('node:fs');for(const p of ['dist/styles.d.ts','dist/styles.d.cts'])f.copyFileSync('src/components/styles.d.ts',p)\"",
+    "lint": "tsc --noEmit",
+    "test": "vitest run test --reporter=verbose"
   },
   "repository": {
     "type": "git",
@@ -50,5 +63,15 @@
   },
   "dependencies": {
     "@rooqx-pay/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "^19.2.0"
+  },
+  "devDependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "vitest": "3.2.7"
   }
 }
