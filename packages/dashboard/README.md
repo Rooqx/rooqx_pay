@@ -34,7 +34,7 @@ On the server configure `createPay` using the existing installed installation an
 
 ## Supported flows and action disposition
 
-All displayed data is projected from bounded, masked, same-origin JSON responses. Search by canonical internal UUIDv7 only; no PII, free provider reference or raw payload search. Amount and credit strings remain exact, never converted to floats or assumed to be 2-decimal currency. Payment, refund and dispute states are separate. Cursor pages use limit 25 with next/previous navigation; credential detail checks the bounded account page, and may require selecting a different record if outside 100 rows.
+All displayed data is projected from bounded, masked, same-origin JSON responses. Search by canonical internal UUIDv7 only; no PII, free provider reference or raw payload search. Amount and credit strings remain exact, never converted to floats or assumed to be 2-decimal currency. Payment, refund and dispute states are separate. Cursor pages use limit 25 with next/previous navigation; credential detail re-reads the selected bounded page (the same submitted filter, cursor and limit 25) and requires the selected metadata ID and account in the fresh response before showing it or offering validation. Refresh records re-reads that page; Back restores the originating search and cursor stack. A moved, missing, or denied record is never rendered from cached metadata. An access/session revision change clears that navigation along with the verified view.
 
 | Shared Admin API row | Behavior |
 |---|---|

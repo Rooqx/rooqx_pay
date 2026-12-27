@@ -8,7 +8,13 @@ import {ActionForm} from "./actions";
 import type {IntentBook} from "./intents";
 
 type Collection="customers"|"payments"|"subscriptions"|"credentials";
-type View={kind:"overview"}|{kind:Collection;customerId?:string}|{kind:"customer";id:string}|{kind:"payment";id:string;customerId:string}|{kind:"subscription";id:string;customerId:string}|{kind:"credential";item:AdminCredentialView};
+type ListLocation={filters:Readonly<Record<string,string>>;stack:readonly (string|undefined)[]};
+type View={kind:"overview"}|{kind:Exclude<Collection,"credentials">;customerId?:string}|{kind:"credentials";location?:ListLocation}|{kind:"customer";id:string}|{kind:"payment";id:string;customerId:string}|{kind:"subscription";id:string;customerId:string}|{kind:"credential";id:string;accountId:string;location:ListLocation};
+const pageLimit=25;
+function pageInput({filters,stack}:ListLocation){
+  const cursor=stack[stack.length-1];
+  return {...filters,limit:pageLimit,...(cursor?{cursor}:{})};
+}
 interface Context {client:AdminClient;session:AdminSessionView;book:IntentBook;onDenied:()=>void;onChanged:()=>void;go:(v:View)=>void}
 const names:Record<Collection,string>={customers:"Customers",payments:"Payments",subscriptions:"Subscriptions",credentials:"Credential metadata"};
 function Empty(){return <Message>No matching records in this verified scope.</Message>;}
@@ -23,13 +29,14 @@ function PageControls({cursorStack,next,onNext,onPrevious}:{cursorStack:readonly
     <button type="button" disabled={!next} onClick={()=>{if(next)onNext(next);}}>Next</button>
   </div>;
 }
-function SearchList<A extends Collection>({action,customerId,client,onDenied,render,revision}:{
-  action:A;customerId?:string;client:AdminClient;onDenied:()=>void;render:(row:AdminResultMap[A]["items"][number])=>ReactNode;revision:number
+function SearchList<A extends Collection>({action,customerId,client,onDenied,render,revision,location}:{
+  action:A;customerId?:string;client:AdminClient;onDenied:()=>void;render:(row:AdminResultMap[A]["items"][number],location:ListLocation)=>ReactNode;revision:number;location?:ListLocation
 }){
-  const uid=useId(),[idText,setIdText]=useState(""),[customerText,setCustomerText]=useState(customerId??""),
-    [filters,setFilters]=useState<Record<string,string>>(customerId?{customerId}:{}),[stack,setStack]=useState<(string|undefined)[]>([undefined]),
+  const uid=useId(),[idText,setIdText]=useState(location?.filters[action==="credentials"?"accountId":"id"]??""),[customerText,setCustomerText]=useState(customerId??""),
+    [filters,setFilters]=useState<Record<string,string>>(location?{...location.filters}:customerId?{customerId}:{}),[stack,setStack]=useState<(string|undefined)[]>(location?[...location.stack]:[undefined]),
     [invalid,setInvalid]=useState(false);
-  const cursor=stack[stack.length-1], input={...filters,limit:25,...(cursor?{cursor}:{})} as AdminInputMap[A];
+  const currentLocation={filters,stack};
+  const input=pageInput(currentLocation) as AdminInputMap[A];
   const state=useRead(client,action,input,onDenied,revision);
   const search=(e:FormEvent)=>{e.preventDefault();setInvalid(false);
     if((idText&&!isUuid(idText))||(customerText&&!isUuid(customerText))){setInvalid(true);return;}
@@ -49,7 +56,7 @@ function SearchList<A extends Collection>({action,customerId,client,onDenied,ren
     {invalid&&<Message error>Use a canonical lowercase UUIDv7. Nothing was sent.</Message>}
     <ReadResult state={state}>{page=>{
       const p=page as AdminPage<AdminResultMap[A]["items"][number]>;
-      return <>{p.items.length===0?<Empty/>:<ul className="rqxp-list">{p.items.map(row=><li key={row.id}>{render(row)}</li>)}</ul>}
+      return <>{p.items.length===0?<Empty/>:<ul className="rqxp-list">{p.items.map(row=><li key={row.id}>{render(row,currentLocation)}</li>)}</ul>}
         <PageControls cursorStack={stack} next={p.nextCursor} onNext={v=>setStack(old=>[...old,v])} onPrevious={()=>setStack(old=>old.slice(0,-1))}/></>;
     }}</ReadResult>
   </Panel>;
@@ -122,9 +129,14 @@ function CredentialCard({ctx,row}:{ctx:Context;row:AdminCredentialView}){
     {ctx.session.role==="owner"&&ctx.session.csrf&&row.purpose!=="other"&&<ActionForm {...ctx} action="validateCredential" fixed={{accountId:row.accountId,purpose:row.purpose,version:row.version}}/>}
     <p className="rqxp-muted">Metadata is not provider qualification. Replace, rotate and revoke are unavailable. No actual credential value is requested or displayed.</p></Panel>;
 }
-function CredentialDetail({ctx,row,revision}:{ctx:Context;row:AdminCredentialView;revision:number}){
-  const state=useRead(ctx.client,"credentials",{accountId:row.accountId,limit:100},ctx.onDenied,revision);
-  return <ReadResult state={state}>{p=>{const current=p.items.find(x=>x.id===row.id);return current?<CredentialCard ctx={ctx} row={current}/>:<Message error>Metadata is unavailable in this bounded account page. Return to credential search.</Message>;}}</ReadResult>;
+function CredentialDetail({ctx,id,accountId,location,revision}:{ctx:Context;id:string;accountId:string;location:ListLocation;revision:number}){
+  // The list already identified a bounded server cursor. Re-read that same
+  // page, never scan history or rely on a cached row to offer a write request.
+  const state=useRead(ctx.client,"credentials",pageInput(location),ctx.onDenied,revision);
+  return <ReadResult state={state}>{p=>{
+    const current=p.items.find(x=>x.id===id&&x.accountId===accountId);
+    return current?<CredentialCard ctx={ctx} row={current}/>:<Message error>Metadata is unavailable in this bounded page. Return to credential search.</Message>;
+  }}</ReadResult>;
 }
 function Overview({ctx,revision}:{ctx:Context;revision:number}){
   const health=useRead(ctx.client,"health",{},ctx.onDenied,revision),backlog=useRead(ctx.client,"backlog",{},ctx.onDenied,revision);
@@ -149,11 +161,11 @@ export function VerifiedDashboard({client,session,book,onDenied}:{client:AdminCl
     case "customers":title="Customers";body=<SearchList key={navigation} {...ctx} action="customers" revision={revision} render={r=><ResourceButton onClick={()=>go({kind:"customer",id:r.id})}><span><Value>{r.id}</Value><small>Created {r.createdAt}</small></span><State>{r.scrubbed?"Scrubbed":"Masked"}</State></ResourceButton>}/>;break;
     case "payments":title="Payments";body=<SearchList key={navigation} {...ctx} action="payments" {...(view.customerId?{customerId:view.customerId}:{})} revision={revision} render={r=><ResourceButton onClick={()=>go({kind:"payment",id:r.id,customerId:r.customerId})}><span><Value>{r.id}</Value><small>Customer {r.customerId}</small></span><span><strong>{r.amountMinor} {r.currency} minor units</strong><small>Payment {r.status} · Refund {r.refundStatus} · Dispute {r.disputeStatus}</small></span></ResourceButton>}/>;break;
     case "subscriptions":title="Subscriptions";body=<SearchList key={navigation} {...ctx} action="subscriptions" {...(view.customerId?{customerId:view.customerId}:{})} revision={revision} render={r=><ResourceButton onClick={()=>go({kind:"subscription",id:r.id,customerId:r.customerId})}><span><Value>{r.id}</Value><small>Customer {r.customerId}</small></span><State>{r.state}</State></ResourceButton>}/>;break;
-    case "credentials":title="Credential metadata";body=<SearchList key={navigation} {...ctx} action="credentials" revision={revision} render={r=><ResourceButton onClick={()=>go({kind:"credential",item:r})}><span><Value>{r.accountId}</Value><small>{r.provider} · {r.purpose} · version {r.version} · {r.source}</small></span><State>{r.hint}</State></ResourceButton>}/>;break;
+    case "credentials":title="Credential metadata";body=<SearchList key={navigation} {...ctx} action="credentials" {...(view.location?{location:view.location}:{})} revision={revision} render={(r,location)=><ResourceButton onClick={()=>go({kind:"credential",id:r.id,accountId:r.accountId,location})}><span><Value>{r.accountId}</Value><small>{r.provider} · {r.purpose} · version {r.version} · {r.source}</small></span><State>{r.hint}</State></ResourceButton>}/>;break;
     case "customer":title="Customer detail";body=<CustomerDetail key={view.id} ctx={ctx} id={view.id} revision={revision}/>;break;
     case "payment":title="Payment detail";body=<PaymentDetail key={view.id} ctx={ctx} id={view.id} customerId={view.customerId} revision={revision}/>;break;
     case "subscription":title="Subscription detail";body=<SubscriptionDetail key={view.id} ctx={ctx} id={view.id} customerId={view.customerId} revision={revision}/>;break;
-    case "credential":title="Credential detail";body=<CredentialDetail key={view.item.id} ctx={ctx} row={view.item} revision={revision}/>;break;
+    case "credential":title="Credential detail";body=<CredentialDetail key={view.id} ctx={ctx} id={view.id} accountId={view.accountId} location={view.location} revision={revision}/>;break;
   }
   const parents={customer:"customers",payment:"payments",subscription:"subscriptions",credential:"credentials"} as const;
   const section=view.kind in parents?parents[view.kind as keyof typeof parents]:view.kind;
@@ -165,7 +177,7 @@ export function VerifiedDashboard({client,session,book,onDenied}:{client:AdminCl
     </nav>
     <div className="rqxp-content"><div className="rqxp-page-header"><h2 ref={heading} tabIndex={-1}>{title}</h2>
       <button type="button" onClick={()=>{setRevision(n=>n+1);setChanged(false);}}>Refresh records</button></div>
-      {view.kind in parents&&<button type="button" onClick={()=>go({kind:section as Collection})}>← Back to {names[section as Collection].toLowerCase()}</button>}
+      {view.kind in parents&&<button type="button" onClick={()=>go(view.kind==="credential"?{kind:"credentials",location:view.location}:{kind:section as Collection})}>← Back to {names[section as Collection].toLowerCase()}</button>}
       {changed&&<Message>Server result recorded. Refresh records to see the latest masked state.</Message>}
       {!session.csrf&&session.role!=="viewer"&&<Message>No write proof is available. View only; contact your host administrator.</Message>}
       {body}
