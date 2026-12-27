@@ -47,8 +47,8 @@ const checkout = await pay.checkout.create({
 });
 ```
 
-The checkout link is an expiring local capability for the later hosted
-presentation. The reference is the merchant order reference, not proof of
+A hosted or custom checkout link is an expiring local capability for
+protected presentation/start (Task 036). The reference is the merchant order reference, not proof of
 a charge. Replays of an identical authorized intent use the same session;
 only the bearer hash is stored and the new link is freshly random. Never log
 the URL. Use the exact server-authorized customer, session ID, order reference
@@ -73,10 +73,12 @@ remote delivery must use an independently reconciled durable task.
   immutable terms hash and reservation/lifecycle state as well. A browser
   token cannot supply or replace this approval. Mismatch/expired approval
   must refuse start before any provider mutation.
-- Subscription checkout and redirect initialization are unsupported:
-  ordinary start refuses subscription mode (Task 034) and there is no
-  public protected start/qualified first-send composition. No conversion
-  command is exported. Custom or hosted link preparation does not send.
+- Subscription checkout remains unsupported: ordinary start refuses all
+  subscription mode (Task 034) and marked conversion. No conversion command
+  is exported. Custom or hosted link preparation does not send. Protected
+  start and direct redirect require the explicit local synthetic
+  checkoutStart installation described below; without it the SDK still
+  refuses direct redirect and never initiates a provider payment.
 - Configured absolute purchase terms, manual credits, and cardless trial (pin planRevisions to the installed immutable revision)
   lifecycle use the existing domain. Pack-relative expiration requires a
   defined stable cutoff; no invented payment-time or session-time policy.
@@ -149,3 +151,42 @@ undo a transaction the existing runtime already committed. Close the SDK to
 cancel its requests; the host closes the installed recovery service itself.
 The public binding does not construct or qualify the protected service; full
 installation wiring and live rail qualification remain explicit blockers.
+
+
+## Protected checkout presentation (Task 036)
+
+The default remains preparation-only. Enable the optional
+CheckoutStartBinding only in an independently qualified local synthetic
+test installation, with the dedicated checkout signing and temporary
+encryption keys and exact origin. See [hosted-checkout](../hosted-checkout/README.md)
+for the full trust and lifecycle contract and the executable
+test/integration/hosted-checkout/checkout.test.ts host fixture for the
+persisted approval and nonce journal. The fixture is not a provider
+factory. Real and sandbox rails, deployed mode, ordinary subscription
+purchase, conversion, and revision replacement remain disabled/unqualified.
+
+- **hosted_page**: return the local checkout capability. The customer's GET
+  displays a read-only summary; the single POST can initiate or resume
+  the attempt. Never send it to analytics or log it.
+- **custom**: the merchant server may use pay.checkout.presentation(token)
+  to read the presentation-only DTO. The token is the final local link
+  component; keep it private. Render the approved amount and labels with
+  context escaping; if a form is returned, submit field proof to its exact
+  action with a plain same-origin form. Use the same restrictive CSP and
+  header policy as the built-in form, including its origin-only document
+  meta policy so the exact Origin survives a no-JS POST without exposing
+  a bearer path. No user-supplied price, return URL or provider fields are
+  accepted.
+- **redirect**: only the trusted server's already-authenticated
+  pay.checkout.create({...approvedInput, presentation:"redirect"})
+  may invoke protected start directly. Inspect result.start:
+  {state:"redirect",url} is a freshly validated provider URL and
+  checkoutUrl is that URL; {state:"pending"} is uncertainty and
+  checkoutUrl remains a local presentation link, not a provider URL.
+  Treat pending as pending and do not retry the provider. Replaying the
+  same trusted intent reauthorizes and may recover a valid existing
+  redirect but never blindly resends.
+
+In all modes the host may fulfill only after authenticated getSession
+receipt or idempotent receipt hook. Neither the provider handoff nor a
+browser page/poll is payment proof.

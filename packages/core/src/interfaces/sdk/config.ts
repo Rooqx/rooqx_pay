@@ -6,6 +6,7 @@ import type { ProviderAdapter } from "../../infra/providers/contract";
 import type { PayConfig,ProviderId,ProviderAccount } from "../../types";
 import { parse,invalid,unsupported,opaque,provider,uuid } from "./validation";
 import { z } from "zod";
+import { checkoutBinding } from "../hosted-checkout/config";
 
 const accounts=z.array(z.strictObject({provider,accountId:uuid,merchantRef:opaque})).max(3);
 const routing=z.strictObject({byCurrency:z.record(z.string().refine(isSupportedCurrency),provider).optional(),fallback:provider.optional()});
@@ -42,11 +43,11 @@ export function sdkConfig(input:PayConfig) {
   if(!input||typeof input!=="object"||types.isProxy(input)||Object.getPrototypeOf(input)!==Object.prototype) return invalid();
   preflight(input);
   const allowed=new Set(["environment","deployment","database","schema","referencePrefix","appOrigin","allowedDestinations","projectId","authorize",
-    "resolveCustomer","providers","webhooks","routing","plans","planRevisions","packs","vault","security","cron","vercelCron","admin","checkout","status","hooks","privacy","recovery"]);
+    "resolveCustomer","providers","webhooks","routing","plans","planRevisions","packs","vault","security","cron","vercelCron","admin","checkout","status","hooks","privacy","recovery","checkoutStart"]);
   for(const k of Reflect.ownKeys(input)) {
     if(typeof k!=="string"||!allowed.has(k)||!("value" in Object.getOwnPropertyDescriptor(input,k)!)) return invalid();
   }
-  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,...root}=input;
+  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,checkoutStart,...root}=input;
   parse(uuid,projectId);
   if(typeof authorize!=="function"||types.isProxy(authorize)||resolveCustomer!==undefined&&(typeof resolveCustomer!=="function"||types.isProxy(resolveCustomer))) return invalid();
   const scopeEpoch=parse(epoch,privacy);
@@ -63,6 +64,7 @@ export function sdkConfig(input:PayConfig) {
   if(Object.keys(process.env).some(k=>/^(STRIPE|PAYSTACK|FLUTTERWAVE)_(SECRET_KEY|WEBHOOK_SECRET)(?:_PREVIOUS)?$/.test(k)&&process.env[k])) return unsupported();
   const checkout=root.checkout===undefined?{}:parse(z.strictObject({pullVerifyOnStatus:z.boolean().optional()}),root.checkout);
   const config=parseConfig({...root,checkout:{pullVerifyOnStatus:false,...checkout}} as RooqxConfigInput,process.env);
+  const startBinding=checkoutBinding(checkoutStart,input,config);
   let reconcile:NonNullable<PayConfig["recovery"]>["reconcile"]|undefined;
   if(recovery!==undefined) {
     if(!recovery||Object.getPrototypeOf(recovery)!==Object.prototype||
@@ -116,6 +118,6 @@ export function sdkConfig(input:PayConfig) {
     hook=d?{onPaymentSucceeded:d.value as NonNullable<NonNullable<PayConfig["hooks"]>["onPaymentSucceeded"]>}:undefined;
   }
   return {config,scope:{projectId,environment:config.environment},authorize,resolveCustomer,map,routes,scopeEpoch,statusKey,clientIp,
-    hook,endpoints,pinnedPlans,reconcile,cronSecret:config.cron.enabled?readSecretString(config.cron.secret):undefined,
+    hook,endpoints,pinnedPlans,reconcile,startBinding,cronSecret:config.cron.enabled?readSecretString(config.cron.secret):undefined,
     vercelSecret:config.vercelCron.enabled?readSecretString(config.vercelCron.secret):undefined};
 }
