@@ -9,6 +9,7 @@ export default defineConfig({
 },
   format: ["esm", "cjs"],
   dts: true,
+  shims: true,
   define: { CLI_VERSION: JSON.stringify(version) },
   clean: true,
   sourcemap: true,
