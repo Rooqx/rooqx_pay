@@ -1,4 +1,4 @@
-import { afterAll,beforeAll,expect,test } from "vitest";
+import { afterEach,beforeEach,expect,test } from "vitest";
 import { Pool,type PoolClient } from "pg";
 import { createServer } from "node:http";
 import { randomBytes,createHash } from "node:crypto";
@@ -21,8 +21,8 @@ import { acquireLease,releaseLease } from "../../../src/orchestration/reconcilia
 import { createCaseService } from "../../../src/domain/payments/cases";
 const schema="admin_037",marker="SYNTHETIC_PERSONAL_BANK_CREDENTIAL_037";
 const env="test" as const;
-const epoch={installationId:"admin-install",readinessNonce:id()};
-const key=randomBytes(32),secret=randomBytes(32).toString("base64url"),replacement=randomBytes(32).toString("base64url");
+let epoch:{installationId:string;readinessNonce:string};
+let key:Buffer,secret:string,replacement:string;
 const secureOrigin="https://admin.synthetic.test";
 let h:PostgresHarness,projectId:string,customerId:string,otherId:string,paymentId:string,accountId:string,merchantRef:string;
 let pool:Pool,pool2:Pool,worker:Pool,db:DatabaseClient<DatabaseSchema>,vaultDb:DatabaseClient<DatabaseSchema>,origin:string,active:Pay;
@@ -31,7 +31,8 @@ let authority:unknown=true,operatorLimit="60",checks=0,failBridgeFinish=false,br
 let evidence:AdminCredentialEvidence[]=[];
 const allPay:Pay[]=[];
 const pools=new Map<Pool,Set<PoolClient>>();
-const server=createServer((req,res)=>{res.setHeader("Set-Cookie","host_cookie=synthetic; Path=/");active.nodeHandler()(req,res);});
+// Teardown owns only resources from the current scenario, including partial setup.
+let fixture:{h?:PostgresHarness;db?:DatabaseClient<DatabaseSchema>;vaultDb?:DatabaseClient<DatabaseSchema>;server?:ReturnType<typeof createServer>}={};
 const scope=()=>({projectId,environment:env});
 const rowScope=()=>({project_id:projectId,environment:env});
 function makePool(role:string,max=12){
@@ -70,14 +71,26 @@ async function financialFixture(){
   });
   return {c,account,pay,merchant};
 }
-beforeAll(async()=>{
-  h=await startPostgres();await provision(h);await installConversionSchema(h,schema);
+beforeEach(async()=>{
+  // A fresh disposable database per scenario isolates even the schema-wide
+  // login budget and append-only secret version fences. Instances and pools
+  // within a scenario still share the same real database and installation.
+  fixture={};allPay.length=0;pools.clear();
+  authority=true;operatorLimit="60";checks=0;failBridgeFinish=false;bridgeAuths=0;evidence=[];
+  epoch={installationId:"admin-install",readinessNonce:id()};
+  key=randomBytes(32);secret=randomBytes(32).toString("base64url");replacement=randomBytes(32).toString("base64url");
+  h=fixture.h=await startPostgres();await provision(h);await installConversionSchema(h,schema);
   projectId=(await h.client.query<{id:string}>(`select id from ${schema}.projects`)).rows[0]!.id;
+  expect((await h.client.query(`select
+    (select count(*)::int from ${schema}.admin_sessions) sessions,
+    (select count(*)::int from ${schema}.login_attempts) attempts,
+    (select count(*)::int from ${schema}.audit_logs where action='admin.secret_epoch') versions`)).rows[0]).toEqual({sessions:0,attempts:0,versions:0});
   await insertRow("privacy_scopes",{installation_id:epoch.installationId,readiness_nonce:epoch.readinessNonce,ready:true,network_window_ms:900000});
   pool=makePool(roles.runtime);pool2=makePool(roles.runtime);worker=makePool(roles.credentialWorker,2);
   expect((await pool.query("select current_user as role")).rows[0].role).toBe(roles.runtime);
-  db=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({deployment:"local",environment:env,database:pool,schema}));
-  vaultDb=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({deployment:"local",environment:env,database:worker,schema}));
+  db=fixture.db=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({deployment:"local",environment:env,database:pool,schema}));
+  vaultDb=fixture.vaultDb=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({deployment:"local",environment:env,database:worker,schema}));
+  const server=fixture.server=createServer((req,res)=>{res.setHeader("Set-Cookie","host_cookie=synthetic; Path=/");active.nodeHandler()(req,res);});
   await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));origin="http://127.0.0.1:"+(server.address() as {port:number}).port;
   const f=await financialFixture();customerId=f.c;accountId=f.account;paymentId=f.pay;merchantRef=f.merchant;
   otherId=id();await insertRow("customers",{id:otherId,external_id:marker+"_"+otherId});
@@ -94,11 +107,12 @@ beforeAll(async()=>{
   preview=instance({mode:"local_preview"});
   stand=standalone();stand2=standalone(secret,1,pool2);active=embedded;
 });
-afterAll(async()=>{
+afterEach(async()=>{
   const failures:unknown[]=[];const clean=async(f:()=>Promise<unknown>)=>{try{await f();}catch(e){failures.push(e);}};
-  if(server.listening)await clean(()=>new Promise<void>((r,j)=>server.close(e=>e?j(e):r())));
+  const server=fixture.server;
+  if(server?.listening)await clean(()=>new Promise<void>((r,j)=>server.close(e=>e?j(e):r())));
   for(const p of allPay)await clean(()=>p.close());
-  await clean(async()=>db?.close());await clean(async()=>vaultDb?.close());
+  await clean(async()=>fixture.db?.close());await clean(async()=>fixture.vaultDb?.close());
   for(const [p,remaining] of pools)await clean(async()=>{
     let timer:ReturnType<typeof setTimeout>|undefined;
     try{
@@ -111,7 +125,7 @@ afterAll(async()=>{
     }finally{clearTimeout(timer);}
     expect(remaining.size).toBe(0);console.log("admin fixture before shutdown outstanding",remaining.size);
   });
-  await clean(async()=>h?.stop());if(failures.length)throw new AggregateError(failures);
+  await clean(async()=>fixture.h?.stop());if(failures.length)throw new AggregateError(failures);
 });
 function route(path:string,o=origin){return o+"/api/pay/admin/"+path;}
 function postReq(path:string,body:unknown,csrf:string,cookie?:string,o=origin,extra:Record<string,string>={}){
@@ -245,7 +259,6 @@ test("database clock expiry and five-minute freshness; secret replacement fences
   expect(Number((await h.client.query(`select count(*) from ${schema}.admin_sessions where revoked_at is null`)).rows[0].count)).toBe(0);
 });
 test("concurrent five-failure keyed-IP admission across instances before comparison, rate rows contain no raw IP/secret",async()=>{
-  await h.client.query(`update ${schema}.login_attempts set created_at=clock_timestamp()-interval '16 minutes'`);
   const a=standalone(replacement,2,pool),b=standalone(replacement,2,pool2);
   const g=await a.adminHandler()(new Request(route("login",secureOrigin)));expect(g.status).toBe(200);const csrf=(await g.json()).csrf;
   const replies=await Promise.all(Array.from({length:8},(_,i)=>(i%2?a:b).adminHandler()(postReq("login",{secret:"wrong-synthetic"},csrf,undefined,secureOrigin))));
@@ -255,16 +268,20 @@ test("concurrent five-failure keyed-IP admission across instances before compari
   expect(JSON.stringify(rows)).not.toContain("192.0.2.12");expect(JSON.stringify(rows)).not.toContain(replacement);
 });
 test("local cardless trial extension and scheduled cancellation reuse protected commands; hook replay is one effect",async()=>{
+  // The trial owns its customer and credits; neither depends on the adjustment test.
+  const trialCustomerId=id();await insertRow("customers",{id:trialCustomerId,external_id:marker+"_"+trialCustomerId});
+  authority="owner";const ownerCsrf=await proof();
+  expect((await write(embedded,"credits/adjust",{commandId:id(),reason:"correction",customerId:trialCustomerId,direction:"up",units:"17"},ownerCsrf)).status).toBe(200);
   authority="operator";const csrf=await proof();
   const plan=await tx(t=>persistPlanRevision(t,{...scope(),accountId,providerPlanId:"plan_"+id(),planKey:"admin-pro",revision:1,
     amountMinor:100n,currency:"USD",interval:"month",productRevision:"v1",features:["read"]}));
-  const subscriptionId=await tx(t=>startTrial(t,{owner:{...scope(),customerId},commandKey:id(),correlationId:id(),accountId,
+  const subscriptionId=await tx(t=>startTrial(t,{owner:{...scope(),customerId:trialCustomerId},commandKey:id(),correlationId:id(),accountId,
     planKey:plan.planKey,planRevisionId:plan.id,kind:"cardless",duration:{days:1}}));
-  const extend={commandId:id(),reason,customerId,subscriptionId,end:new Date(Date.now()+2*86400000).toISOString()};
+  const extend={commandId:id(),reason,customerId:trialCustomerId,subscriptionId,end:new Date(Date.now()+2*86400000).toISOString()};
   const e=await write(embedded,"subscriptions/extend-trial",extend,csrf);expect(e.status).toBe(200);
   expect(await e.json()).toMatchObject({id:subscriptionId,status:"completed"});
   expect((await write(second,"subscriptions/extend-trial",extend,csrf)).status).toBe(200);
-  const cancel={commandId:id(),reason,customerId,subscriptionId};
+  const cancel={commandId:id(),reason,customerId:trialCustomerId,subscriptionId};
   expect((await write(embedded,"subscriptions/cancel",cancel,csrf)).status).toBe(200);
   const row=(await h.client.query(`select auto_renew,cancel_at,trial_end from ${schema}.subscriptions where id=$1`,[subscriptionId])).rows[0];
   expect(row.auto_renew).toBe(false);expect(row.cancel_at.getTime()).toBe(row.trial_end.getTime());
@@ -280,7 +297,7 @@ test("local cardless trial extension and scheduled cancellation reuse protected 
   await h.client.query(`update ${schema}.hook_deliveries set state='dead_letter' where id=$1`,[hookId]);
   expect((await write(embedded,"hooks/replay",rv,csrf)).status).toBe(200);
   expect((await h.client.query(`select state,generation::int from ${schema}.hook_deliveries where id=$1`,[hookId])).rows[0]).toMatchObject({state:"dead_letter",generation:1});
-  const list=await embedded.adminHandler()(new Request(route("entitlements?customerId="+customerId)));
+  const list=await embedded.adminHandler()(new Request(route("entitlements?customerId="+trialCustomerId)));
   expect(list.status).toBe(200);expect(await list.json()).toMatchObject({spendableCredits:"17",features:["read"]});
 });
 test("F20 synthetic independently verified same-merchant rotation, overlap, compromise and historic payment lookup; runtime cannot change credentials",async()=>{
@@ -321,23 +338,45 @@ test("F20 synthetic independently verified same-merchant rotation, overlap, comp
   expect(content).toContain("••••");
 });
 test("scope readiness, masked privacy, owner unavailable operations, and stale host principal fail closed",async()=>{
+  const {c:customerId,pay:paymentId,account:accountId,merchant:merchantRef}=await financialFixture();
+  // Populate the masked reads independently of the trial and rotation tests.
+  const plan=await tx(t=>persistPlanRevision(t,{...scope(),accountId,providerPlanId:"plan_"+id(),planKey:"admin-privacy",revision:1,
+    amountMinor:100n,currency:"USD",interval:"month",productRevision:"v1",features:["read"]}));
+  const subscriptionId=await tx(t=>startTrial(t,{owner:{...scope(),customerId},commandKey:id(),correlationId:id(),accountId,
+    planKey:plan.planKey,planRevisionId:plan.id,kind:"cardless",duration:{days:1}}));
+  const binding:MerchantBinding={...scope(),accountId,provider:"stripe",merchantRef};
+  const credential:CredentialEvidence={binding,purpose:"api",version:1,source:"environment",status:"verified"};
+  await tx(t=>stageEnvironmentCredential(t,binding,"api",{evidence:credential,action:"stage",auditRef:id()}),vaultDb);
+  await tx(t=>activateCredential(t,binding,"api",{evidence:credential,action:"activate",auditRef:id()}),vaultDb);
+  const eventId=id();
+  await insertRow("payment_events",{id:eventId,customer_id:customerId,account_id:accountId,payment_id:paymentId,fact_key:id(),
+    kind:marker,source:"lookup",correlation_id:id(),observed_at:new Date(),facts:JSON.stringify({private:marker})});
   authority="owner";const csrf=await proof();
+  const reservation=await write(embedded,"refunds",{commandId:id(),reason,customerId,paymentId,amountMinor:"35"},csrf);
+  expect(reservation.status).toBe(200);
+  const refund=await reservation.json();
+  expect(refund).toMatchObject({id:expect.any(String),paymentId,amountMinor:"35",status:"pending"});
   for(const [path,data] of [
-    ["refunds/retry-bank",{customerId,paymentId,refundId:(await h.client.query(`select id from ${schema}.refunds where payment_id=$1 limit 1`,[paymentId])).rows[0].id}],
+    ["refunds/retry-bank",{customerId,paymentId,refundId:refund.id}],
     ["exports",{customerId,requestId:id()}],
   ] as const)expect((await write(embedded,path,{commandId:id(),reason:"operator_review",...data},csrf)).status).toBe(503);
+  expect((await h.client.query(`select id,status from ${schema}.refunds where project_id=$1 and environment=$2 and payment_id=$3`,[projectId,env,paymentId])).rows).toEqual([{id:refund.id,status:"pending"}]);
   authority={authorized:true,actorId:"owner",role:"owner",reauthenticatedAt:Date.now()-301000} satisfies AdminAuthority;
   expect((await write(embedded,"credits/adjust",{commandId:id(),reason:"correction",customerId,direction:"up",units:"1"},csrf)).status).toBe(403);
   authority=true;
   for(const r of ["timeline?kind=payment&customerId="+customerId+"&resourceId="+paymentId,"payments","customers","subscriptions","backlog","health","credentials"]){
-    const x=await embedded.adminHandler()(new Request(route(r)));expect(x.status).toBe(200);expect(await x.text()).not.toContain(marker);
+    const x=await embedded.adminHandler()(new Request(route(r)));expect(x.status).toBe(200);
+    const content=await x.text();expect(content).not.toContain(marker);expect(content).not.toContain(merchantRef);
+    const result=JSON.parse(content);
+    if(r.startsWith("timeline"))expect(result.items).toEqual(expect.arrayContaining([expect.objectContaining({id:eventId,kind:"other"})]));
+    if(r==="subscriptions")expect(result.items).toEqual(expect.arrayContaining([expect.objectContaining({id:subscriptionId})]));
+    if(r==="credentials")expect(result.items).toEqual(expect.arrayContaining([expect.objectContaining({accountId,version:1,hint:"••••"})]));
   }
   await h.client.query(`update ${schema}.privacy_scopes set ready=false where project_id=$1 and environment='test'`,[projectId]);
   try{expect((await embedded.adminHandler()(new Request(route("customers")))).status).toBe(409);}
   finally{await h.client.query(`update ${schema}.privacy_scopes set ready=true where project_id=$1 and environment='test'`,[projectId]);}
 });
 test("standalone account/global budget, compromise revokes all sessions, audited actor is actual session",async()=>{
-  await h.client.query(`update ${schema}.login_attempts set created_at=clock_timestamp()-interval '16 minutes'`);
   const p=standalone(replacement,2),a=await login(p,replacement),b=await login(p,replacement);
   const revoke=await p.adminHandler()(postReq("sessions/revoke",{commandId:id(),reason:"compromise"},a.csrf,a.cookie,secureOrigin));
   expect(revoke.status).toBe(200);
@@ -386,6 +425,20 @@ test("owner local reviewed case disposition uses only existing protected destina
 });
 test("installed cleanup respects short network retention and cleans expired/revoked sessions under cleanup role",async()=>{
   const recent=id(),held=id(),old=id();
+  const sessions=standaloneSessions(scope(),epoch.installationId,epoch.readinessNonce,secret,Buffer.from(secret,"base64url"),1,secureOrigin);
+  const {expired,revoked,activeSession}=await tx(async t=>{
+    expect(await sessions.current(t)).toBe(true);
+    const now=await t.readClockTimestamp();
+    const expired=await sessions.issue(t,new Date(now.getTime()-9*3600000),new Date(now.getTime()-3600000));
+    const revoked=await sessions.issue(t,new Date(now.getTime()-60000),new Date(now.getTime()+3600000));
+    const activeSession=await sessions.issue(t,now,new Date(now.getTime()+8*3600000));
+    await sessions.revoke(t,revoked.id,now);
+    return {expired:expired.id,revoked:revoked.id,activeSession:activeSession.id};
+  });
+  const sessionRows=async()=> (await h.client.query(`select id,revoked_at is not null as revoked,expires_at<=clock_timestamp() as expired from ${schema}.admin_sessions where project_id=$1 and environment=$2 and id=any($3::uuid[]) order by id`,[projectId,env,[expired,revoked,activeSession]])).rows;
+  expect(await sessionRows()).toEqual(expect.arrayContaining([
+    {id:expired,revoked:false,expired:true},{id:revoked,revoked:true,expired:false},{id:activeSession,revoked:false,expired:false},
+  ]));
   await h.client.query(`insert into ${schema}.login_attempts(id,project_id,environment,action,ip_hash,created_at) values
     ($1,$4,'test','admin.login.attempt',decode('aa','hex'),clock_timestamp()),
     ($2,$4,'test','admin.login.attempt',decode('bb','hex'),clock_timestamp()-interval '2 days'),
@@ -395,18 +448,19 @@ test("installed cleanup respects short network retention and cleans expired/revo
   const c=await h.connect();
   try{
     await c.query("SET ROLE "+roles.cleanup);
+    expect((await c.query("select current_user as role")).rows[0].role).toBe(roles.cleanup);
     for(let i=0;i<25;i++){
       const r=await c.query(`select ${schema}.privacy_cleanup_one($1,'test',$2,$3,$4,$5,$6) result`,[projectId,epoch.installationId,lease!.id,lease!.owner,lease!.generation,epoch.readinessNonce]);
       if(r.rows[0].result==="empty")break;
     }
     const remain=(await h.client.query(`select id from ${schema}.login_attempts where id=any($1::uuid[])`,[[recent,held,old]])).rows.map(r=>r.id);
     expect(remain).toEqual(expect.arrayContaining([recent,held]));expect(remain).not.toContain(old);
+    expect(await sessionRows()).toEqual([{id:activeSession,revoked:false,expired:false}]);
     expect(await releaseLease(db,lease!)).toBe(true);
   }finally{await h.close(c);}
 });
 test("both standalone and actual embedded mounted writes share authorization and ledger replay",async()=>{
-  // Database time and real new cookie session after the earlier budget tests.
-  await h.client.query(`update ${schema}.login_attempts set created_at=clock_timestamp()-interval '16 minutes'`);
+  // Database time and a real cookie session in this isolated fixture.
   const p=standalone(replacement,2),q=standalone(replacement,2,pool2),a=await login(p,replacement);
   const v={commandId:id(),reason:"correction",customerId:otherId,direction:"up",units:"5"};
   const r=await p.nextHandler().POST(postReq("credits/adjust",v,a.csrf,a.cookie,secureOrigin));expect(r.status).toBe(200);
