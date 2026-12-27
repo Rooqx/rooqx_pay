@@ -6,6 +6,7 @@ import type { ProviderAdapter } from "../../infra/providers/contract";
 import type { PayConfig,ProviderId,ProviderAccount } from "../../types";
 import { parse,invalid,unsupported,opaque,provider,uuid } from "./validation";
 import { z } from "zod";
+import { adminConfig,adminInput } from "../admin/config";
 import { checkoutBinding } from "../hosted-checkout/config";
 
 const accounts=z.array(z.strictObject({provider,accountId:uuid,merchantRef:opaque})).max(3);
@@ -17,7 +18,7 @@ function preflight(value:unknown,path:string[]=[],seen=new WeakSet<object>()) {
   if(value===null||typeof value!=="object") return;
   if(path.join(".")==="database"||(/^webhooks\.\d+\.adapter$/.test(path.join(".")))) return;
   if(types.isUint8Array(value)) {
-    if(!["security.checkoutSigningKey","security.tempDataEncryptionKey","status.rateKey"].includes(path.join("."))||
+    if(!["security.checkoutSigningKey","security.tempDataEncryptionKey","status.rateKey","admin.csrfKey"].includes(path.join("."))||
       ![Uint8Array.prototype,Buffer.prototype].includes(Object.getPrototypeOf(value))||
       Reflect.ownKeys(value).some(k=>typeof k!=="string"||!/^\d+$/.test(k))) return invalid();
     return;
@@ -47,7 +48,7 @@ export function sdkConfig(input:PayConfig) {
   for(const k of Reflect.ownKeys(input)) {
     if(typeof k!=="string"||!allowed.has(k)||!("value" in Object.getOwnPropertyDescriptor(input,k)!)) return invalid();
   }
-  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,checkoutStart,...root}=input;
+  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,checkoutStart,admin,...root}=input;
   parse(uuid,projectId);
   if(typeof authorize!=="function"||types.isProxy(authorize)||resolveCustomer!==undefined&&(typeof resolveCustomer!=="function"||types.isProxy(resolveCustomer))) return invalid();
   const scopeEpoch=parse(epoch,privacy);
@@ -63,7 +64,7 @@ export function sdkConfig(input:PayConfig) {
   // environment credentials or manufacture a foundation scope proof from an account label.
   if(Object.keys(process.env).some(k=>/^(STRIPE|PAYSTACK|FLUTTERWAVE)_(SECRET_KEY|WEBHOOK_SECRET)(?:_PREVIOUS)?$/.test(k)&&process.env[k])) return unsupported();
   const checkout=root.checkout===undefined?{}:parse(z.strictObject({pullVerifyOnStatus:z.boolean().optional()}),root.checkout);
-  const config=parseConfig({...root,checkout:{pullVerifyOnStatus:false,...checkout}} as RooqxConfigInput,process.env);
+  const config=parseConfig({...root,admin:adminInput(admin),checkout:{pullVerifyOnStatus:false,...checkout}} as RooqxConfigInput,process.env);
   const startBinding=checkoutBinding(checkoutStart,input,config);
   let reconcile:NonNullable<PayConfig["recovery"]>["reconcile"]|undefined;
   if(recovery!==undefined) {
@@ -77,7 +78,7 @@ export function sdkConfig(input:PayConfig) {
     reconcile=signal=>installedReconcile(signal);
   }
   if((config.cron.enabled||config.vercelCron.enabled)&&!reconcile) return unsupported();
-  if(config.checkout.pullVerifyOnStatus||!["disabled","embedded"].includes(config.admin.mode)) return unsupported();
+  if(config.checkout.pullVerifyOnStatus) return unsupported();
   const endpoints=new Map<ProviderId,{adapter:Pick<ProviderAdapter,"scope"|"parseAndVerifyWebhook">;admit:(request:Request)=>Promise<boolean>}>();
   if(webhooks!==undefined) {
     if(types.isProxy(webhooks)||!Array.isArray(webhooks)||webhooks.length>3) return invalid();
@@ -117,7 +118,8 @@ export function sdkConfig(input:PayConfig) {
     if(d&&(!("value" in d)||typeof d.value!=="function"||types.isProxy(d.value))) return invalid();
     hook=d?{onPaymentSucceeded:d.value as NonNullable<NonNullable<PayConfig["hooks"]>["onPaymentSucceeded"]>}:undefined;
   }
-  return {config,scope:{projectId,environment:config.environment},authorize,resolveCustomer,map,routes,scopeEpoch,statusKey,clientIp,
+  const installedAdmin=adminConfig(admin,config,statusKey);
+  return {config,installedAdmin,scope:{projectId,environment:config.environment},authorize,resolveCustomer,map,routes,scopeEpoch,statusKey,clientIp,
     hook,endpoints,pinnedPlans,reconcile,startBinding,cronSecret:config.cron.enabled?readSecretString(config.cron.secret):undefined,
     vercelSecret:config.vercelCron.enabled?readSecretString(config.vercelCron.secret):undefined};
 }

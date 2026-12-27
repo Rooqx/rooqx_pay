@@ -25,6 +25,7 @@ import { createRecoveryHandlers } from "../http/recovery";
 import { adapters } from "../http";
 import { createCheckoutStart } from "../hosted-checkout/start";
 import { checkoutHandlers } from "../http/checkout";
+import { adminHandlers } from "../http/admin";
 import type { AuthorityResult,CheckoutInput,Currency,CustomerSource,Pay,PayConfig,ProviderId,Receipt,Subscription } from "../../types";
 import { sdkConfig } from "./config";
 import { cancelSchema,checkoutSchema,creditSchema,customerPage,extensionSchema,grantSchema,invalid,key,opaque,parse,
@@ -202,8 +203,13 @@ export function createPay(input:PayConfig):Pay {
     });
   }
   const start=c.startBinding?createCheckoutStart(config,scope,c.scopeEpoch,c.startBinding,tx,shutdown.signal):undefined;
-  const http=adapters({...recovery,webhooks:endpoints,...(start?{checkout:checkoutHandlers(start)}:{})},config.appOrigin??"http://127.0.0.1");
+  const adminTx=<T>(work:(t:Tx)=>Promise<T>)=>tx(async t=>{
+    const value=await work(t);await ready(t);return value;
+  });
+  const admin=adminHandlers(db,scope,c.installedAdmin,config.appOrigin,c.scopeEpoch.installationId,c.scopeEpoch.readinessNonce,adminTx,shutdown.signal);
+  const http=adapters({...recovery,admin,webhooks:endpoints,...(start?{checkout:checkoutHandlers(start)}:{})},config.appOrigin??"http://127.0.0.1");
   const pay:Pay={
+    adminHandler:()=>admin,
     checkout:{
       create:raw=>guarded(async()=>{
         const v=parse(checkoutSchema,raw) as unknown as CheckoutInput;

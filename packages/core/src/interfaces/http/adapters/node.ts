@@ -2,6 +2,7 @@ import type { IncomingMessage,ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { HttpHandler } from "../../../types";
 import { httpResponse } from "../router";
+import { recordAdminSocket } from "../../admin/network";
 
 /** Mount before body parsers. Never trust Host, forwarded scheme or parsed webhook JSON. */
 export function nodeAdapter(handle:HttpHandler,origin:string) {
@@ -23,11 +24,21 @@ export function nodeAdapter(handle:HttpHandler,origin:string) {
           req.once("aborted",()=>abort.abort());
           const init:RequestInit & {duplex?:"half"}={method,headers,signal:abort.signal};
           if(body) {init.body=Readable.toWeb(req) as ReadableStream<Uint8Array>;init.duplex="half";}
-          result=await handle(new Request(origin+path,init));
+          const webRequest=new Request(origin+path,init);
+          // A duplicated Host or any untrusted forwarded value cannot qualify preview/login.
+          const hostCount=req.rawHeaders.filter((v,i)=>i%2===0&&v.toLowerCase()==="host").length;
+          if(hostCount===1)recordAdminSocket(webRequest,req.socket.remoteAddress,req.headers.host,
+            (req.socket as {encrypted?:boolean}).encrypted===true);
+          result=await handle(webRequest);
         }
       } catch { result=httpResponse(400); }
       res.statusCode=result.status;
-      result.headers.forEach((value,name)=>res.setHeader(name,value));
+      result.headers.forEach((value,name)=>{if(name!=="set-cookie")res.setHeader(name,value);});
+      const cookies=result.headers.getSetCookie();
+      if(cookies.length){
+        const previous=res.getHeader("set-cookie");
+        res.setHeader("set-cookie",[...(Array.isArray(previous)?previous:previous===undefined?[]:[String(previous)]),...cookies]);
+      }
       res.end(Buffer.from(await result.arrayBuffer()));
     })().catch(()=>{if(!res.headersSent) res.statusCode=503;res.end();});
   };
