@@ -122,24 +122,92 @@ async function verifyDurable(a:ConversionApproval,s:ConversionSend,checkCustomer
 }
 function barrier(){let release!:()=>void;const wait=new Promise<void>(r=>{release=r;});return {wait,release};}
 
-test("auth, commit before I/O, exact bounds, no financial effects, concurrent replay and restart never resend",async()=>{
+// Bound waits independently of Vitest's outer timeout so a failed assertion
+// cannot strand a synthetic sender or a second real database request.
+async function bounded<T>(promise:Promise<T>,label:string):Promise<T> {
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try {
+    return await Promise.race([promise,new Promise<never>((_,reject)=>{
+      timer=setTimeout(()=>reject(Error("stage2 barrier timed out: "+label)),5000);
+    })]);
+  }finally{clearTimeout(timer);}
+}
+async function preciseApproval() {
   const f=await fixture();
   // Preserve a real sub-millisecond T; the original trial snapshot remains unchanged.
   await h.client.query(`UPDATE ${schema}.subscriptions SET trial_end=trial_end+interval '1 microsecond' WHERE id=$1`,[f.subscriptionId]);
-  const a=await f.purchase(); let calls=0;
-  const svc=service(a,async s=>{calls++; await verifyDurable(a,s);});
-  const endpoint=createConversionEndpoint(db,svc);
-  const result=await Promise.all([endpoint(req(a)),endpoint(req(a))]);
-  expect(result.map(r=>r.kind).sort()).toEqual(["pending","sent"]);
-  expect(calls).toBe(1);
-  expect(await createConversionEndpoint(db,svc)(req(a))).toMatchObject({kind:"pending"});
-  expect(calls).toBe(1);
-  expect(await rows(a)).toEqual([expect.objectContaining({state:"uncertain",conversion_policy:"bounded_preexpiry_v1",
+  return f.purchase();
+}
+async function assertReplayState(a:ConversionApproval,svc:ConversionServices,s:ConversionSend,calls:()=>number,onUnexpectedSend:()=>void) {
+  expect(calls()).toBe(1);
+  expect(await createConversionEndpoint(db,svc)(req(a))).toEqual({kind:"pending",attemptId:s.attemptId});
+  expect(calls()).toBe(1);
+  expect(await rows(a)).toEqual([expect.objectContaining({id:s.attemptId,state:"uncertain",conversion_policy:"bounded_preexpiry_v1",
     capture_exact:true,ceiling_exact:true,authorized_send:true,t:a.trialEnd})]);
+  const identity=await pool.query(`SELECT a.request_key,a.reference,a.conversion_command_id,p.id AS payment_id
+    FROM ${schema}.provider_transactions a JOIN ${schema}.payments p ON p.attempt_id=a.id WHERE a.id=$1`,[s.attemptId]);
+  expect(identity.rows).toEqual([{request_key:s.requestKey,reference:s.reference,conversion_command_id:s.commandId,payment_id:s.paymentId}]);
   await noEffects(a,1);
-  await expect(createConversionEndpoint(db,service({...a,actorRef:"changed"},async()=>{calls++;}))(req(a))).rejects.toMatchObject({code:"IDEMPOTENCY_CONFLICT"});
-  expect(calls).toBe(1);
-});
+  await expect(createConversionEndpoint(db,service({...a,actorRef:"changed"},async()=>{onUnexpectedSend();}))(req(a))).rejects.toMatchObject({code:"IDEMPOTENCY_CONFLICT"});
+  expect(calls()).toBe(1);
+}
+
+test("auth, commit before I/O, exact bounds, no financial effects, replay during I/O and restart never resend",async()=>{
+  const a=await preciseApproval(),probed=barrier(),release=barrier();
+  let calls=0, sent:ConversionSend|undefined;
+  const svc=service(a,async s=>{
+    calls++;sent=s;
+    // No duplicate transaction is active yet. NOWAIT tests the sender's
+    // own committed/released locks, not a legitimately concurrent replay.
+    await verifyDurable(a,s);
+    probed.release();
+    await bounded(release.wait,"release synthetic send");
+  });
+  const endpoint=createConversionEndpoint(db,svc);
+  const original=endpoint(req(a));
+  let duplicate:ReturnType<typeof endpoint>|undefined;
+  try{
+    await bounded(Promise.race([probed.wait,original.then(r=>{throw Error("sender returned before durable probe: "+r.kind);})]),"durable probe");
+    expect(calls).toBe(1);
+    duplicate=endpoint(req(a));
+    expect(sent).toBeDefined();
+    expect(await bounded(duplicate,"duplicate while send open")).toEqual({kind:"pending",attemptId:sent!.attemptId});
+    expect(calls).toBe(1);
+    release.release();
+    expect(await bounded(original,"original completion")).toEqual({kind:"sent",attemptId:sent!.attemptId});
+    await assertReplayState(a,svc,sent!,()=>calls,()=>{calls++;});
+  }finally{
+    release.release();
+    await Promise.allSettled([original,...(duplicate?[duplicate]:[])]);
+  }
+},15000);
+
+test("simultaneous cold conversion requests contend; one original identity, one send, restart never resends",async()=>{
+  const a=await preciseApproval(),both=barrier(),start=barrier();
+  let initial=0,calls=0,sent:ConversionSend|undefined;
+  const svc=service(a,async s=>{calls++;sent=s;},async r=>{
+    if(r.approvalId!==a.consentId)return null;
+    if(++initial<=2){
+      if(initial===2)both.release();
+      await bounded(start.wait,"cold requests admitted together");
+    }
+    return a;
+  });
+  const endpoint=createConversionEndpoint(db,svc);
+  const first=endpoint(req(a)),second=endpoint(req(a));
+  try{
+    await bounded(Promise.race([both.wait,first.then(()=>{throw Error("first returned before contention");}),second.then(()=>{throw Error("second returned before contention");})]),"both cold requests");
+    start.release();
+    const result=await bounded(Promise.all([first,second]),"cold contention");
+    expect(result.map(r=>r.kind).sort()).toEqual(["pending","sent"]);
+    expect(calls).toBe(1);expect(sent).toBeDefined();
+    expect(result.map(r=>r.attemptId)).toEqual([sent!.attemptId,sent!.attemptId]);
+    await assertReplayState(a,svc,sent!,()=>calls,()=>{calls++;});
+  }finally{
+    start.release();
+    await Promise.allSettled([first,second]);
+  }
+},15000);
 
 test("confirmed rollback of entire admission permits same genuine approval once; fresh command/session on same order cannot resend",async()=>{
   const f=await fixture(),a=await f.purchase();let calls=0;

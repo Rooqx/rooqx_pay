@@ -99,6 +99,54 @@ export interface ProviderPlansTable {
   terms_hash: string;
 }
 
+/** Immutable local approved material. Generated scope columns are not caller-writable. */
+export interface PlanPreparationsTable {
+  id: string;
+  command_id: string;
+  project_id: string;
+  environment: "test" | "live";
+  account_id: string;
+  command_owner_scope: ColumnType<string, never, never>;
+  operation_kind: ColumnType<string, never, never>;
+  installation_id: string;
+  provider: "stripe" | "paystack" | "flutterwave";
+  plan_key: string;
+  revision: number;
+  predecessor_id: string | null;
+  predecessor_revision: number | null;
+  amount_minor: Int8;
+  currency: string;
+  billing_interval: string;
+  product_revision: Json;
+  features: Json;
+  format_version: number;
+  hash_version: number;
+  request_hash: string;
+  created_at: DefaultTimestamp;
+}
+
+/** Immutable local binding, not provider admission. */
+export interface PlanBindingsTable {
+  command_id: string;
+  preparation_id: string;
+  project_id: string;
+  environment: "test" | "live";
+  account_id: string;
+  installation_id: string;
+  provider: "stripe" | "paystack" | "flutterwave";
+  plan_key: string;
+  revision: number;
+  format_version: number;
+  hash_version: number;
+  request_hash: string;
+  actor_ref: string;
+  generation: Int8;
+  lease_owner: string;
+  verified_at: ColumnType<Date, string, never>;
+  approval_digest: string;
+  bound_at: DefaultTimestamp;
+}
+
 /** Internal row contract for idempotency_keys; database constraints remain authoritative. */
 export interface IdempotencyKeysTable {
   id: string;
@@ -672,6 +720,8 @@ export interface DatabaseSchema {
   customers: CustomersTable;
   customer_provider_links: CustomerProviderLinksTable;
   provider_plans: ProviderPlansTable;
+  plan_preparations: PlanPreparationsTable;
+  plan_bindings: PlanBindingsTable;
   idempotency_keys: IdempotencyKeysTable;
   orders: OrdersTable;
   order_revisions: OrderRevisionsTable;

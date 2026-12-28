@@ -131,7 +131,14 @@ export async function prepareRewrap(
   if (!config.enabled) throw failure();
   let clear: Buffer | undefined;
   try {
+    // A configured target is not necessarily the independently active master.
+    // In particular an already-current envelope under a retired target is not
+    // a verified no-op; do not decrypt simply to report it as current.
+    if (authority.masterStatus(config.activeVersion) !== "active" ||
+        authority.allowsSecret(context) !== true) throw failure();
     useSecret(config, salt, context, value, authority, bytes => {clear = Buffer.from(bytes);});
+    if (authority.masterStatus(config.activeVersion) !== "active" ||
+        authority.allowsSecret(context) !== true) throw failure();
     if (value.keyVersion === config.activeVersion) return null;
     if (!clear) throw failure();
     return await sealSecret(config, salt, context, clear, authority);

@@ -1,6 +1,6 @@
 # Internal installer contract
 
-Import `installationMigrations` from `005_trial_conversion_authority.ts` for fresh installs and upgrades. The registration in `002_recovery_backlog.ts` remains the historical v1/v2 sequence for upgrade tests. Version 2 adds nullable scoped sweep backlog measurements and only runtime column UPDATE grants. Existing samples are unknown; failed migration transactions roll back DDL and history together. Do not edit applied migration definitions.
+Import `installationMigrations` from `007_plan_bindings.ts` for fresh installs and upgrades. The registration in `002_recovery_backlog.ts` remains the historical v1/v2 sequence for upgrade tests. Version 2 adds nullable scoped sweep backlog measurements and only runtime column UPDATE grants. Existing samples are unknown; failed migration transactions roll back DDL and history together. Do not edit applied migration definitions.
 
 `createInitialMigration(roles)` defines version 1, `001_init`, for the unchanged
 `runMigrations` installer. This is an internal source consumer, with no SDK export
@@ -236,3 +236,8 @@ Do not drop authority on downgrade or run pre-v5 readers with marked pending
 attempts. Stop admission, retain recovery-compatible readers, and preserve
 original money accountability. Keep E2 disabled until independent approval
 of later stages and provider capability.
+
+Version 6 appends immutable local plan preparations with scoped command, account and exact predecessor references. Runtime gains SELECT and INSERT on the new table only. The insert-only history trigger denies mutation even by ordinary owner SQL. Preparation is not a provider plan, command completion or send authorization. Prior versions remain unchanged; use a new migration for future schema changes.
+
+
+Version 7 is local B1 binding only. Quiesce all plan writers for upgrade; the transaction locks command, preparation and audit tables before its preflight and holds them through guard installation. Unexplained historical plan states block the upgrade; do not rewrite history, backfill or drop bindings. Runtime has SELECT/INSERT on plan_bindings only. The original command.pending audit remains conservative and plan.binding is not dispatch authority. Rollback software only with writers fenced; never erase binding evidence. Database guards check structural transitions, not authenticated operator authority. No provider dispatch, CLI plans:sync, final outcome or financial effects.

@@ -75,17 +75,26 @@ export async function commitRewrap(
   const latest = await readRewrapCandidate(tx,c,evidence);
   if (latest.keyVersion !== old.keyVersion || !latest.nonce.equals(old.nonce) ||
       !latest.tag.equals(old.tag) || !latest.ciphertext.equals(old.ciphertext)) return false;
+  // An authority change while awaiting the account lock or exact-row read must
+  // not permit writing an envelope under a newly retired target. These checks
+  // are defense in depth; the installed worker must also hold the independent
+  // authority fence through transaction commit.
+  if (authority.allowsSecret(c) !== true || authority.masterStatus(replacement.keyVersion) !== "active") throw deny();
   // Prove both envelopes authenticate and carry the same bytes before replacing durable data.
   useSecret(config,salt,c,latest,authority,original=>{
     useSecret(config,salt,c,replacement,authority,rewrapped=>{
       if (!original.equals(rewrapped)) throw deny();
     });
   });
+  if (authority.allowsSecret(c) !== true || authority.masterStatus(replacement.keyVersion) !== "active") throw deny();
   const result = await tx.db.updateTable("encrypted_secrets").set({
     key_version:replacement.keyVersion,nonce:replacement.nonce,ciphertext:replacement.ciphertext,tag:replacement.tag
   }).where("project_id","=",c.projectId).where("environment","=",c.environment).where("account_id","=",c.accountId)
     .where("purpose","=",c.purpose).where("version","=",c.credentialVersion).where("secret_ref","=",c.secretId)
     .where("key_version","=",old.keyVersion).where("nonce","=",old.nonce).where("ciphertext","=",old.ciphertext)
     .where("tag","=",old.tag).where("revoked_at","is",null).executeTakeFirst();
+  // A rejection after the awaited write must abort the caller-owned transaction,
+  // never turn a rolled-back row into a completed rotation.
+  if (authority.allowsSecret(c) !== true || authority.masterStatus(replacement.keyVersion) !== "active") throw deny();
   return result.numUpdatedRows === 1n;
 }

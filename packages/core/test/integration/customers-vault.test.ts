@@ -124,12 +124,20 @@ test("F20/F23: authenticated rewrap resumes with stale CAS rejected and restrict
   // No write occurred before interruption; two workers prepare independently from the old snapshot.
   const replacement=await prepareRewrap(rotated,salt,c,snapshot,a);
   expect(replacement).not.toBeNull();
+  let targetChecks=0;
+  const retiredDuringRead:VaultAuthority={...a,masterStatus:version=>version===2&&++targetChecks>1?"retired":"active"};
+  await expect(committed(worker,tx=>commitRewrap(tx,c,snapshot,replacement!,[e],retiredDuringRead,rotated,salt)))
+    .rejects.toMatchObject({code:"UNSUPPORTED_CAPABILITY"});
+  expect(targetChecks).toBeGreaterThan(1);
+  expect(await committed(worker,tx=>readRewrapCandidate(tx,c,[e]))).toEqual(snapshot);
   const races=await Promise.all([committed(worker,tx=>commitRewrap(tx,c,snapshot,interrupted!,[e],a,rotated,salt)),
     committed(worker,tx=>commitRewrap(tx,c,snapshot,replacement!,[e],a,rotated,salt))]);
   expect(races.sort()).toEqual([false,true]);
   const latest=await committed(worker,tx=>readRewrapCandidate(tx,c,[e]));
   expect(latest.keyVersion).toBe(2);
   expect(await prepareRewrap(rotated,salt,c,latest,a)).toBeNull();
+  const retiredTarget:VaultAuthority={...a,masterStatus:version=>version===2?"retired":"active"};
+  await expect(prepareRewrap(rotated,salt,c,latest,retiredTarget)).rejects.toMatchObject({code:"UNSUPPORTED_CAPABILITY"});
   await committed(worker,tx=>useStoredCredential(tx,rotated,salt,c,[e],a,b=>expect(b.toString()).toBe("synthetic")));
   await expect(committed(runtime,tx=>readRewrapCandidate(tx,c,[e]))).rejects.toMatchObject({code:"INTERNAL_ERROR"});
   await asRole(h!,roles.credentialWorker,async conn=>{
@@ -148,4 +156,64 @@ test("T07: historical payment reads its original account, never forged owner or 
   expect(original.accountId).toBe(graph.account);
   await expect(committed(runtime,tx=>historicalPaymentBinding(tx,{...owner,customerId:graph.otherCustomer},graph.payment))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
   await expect(committed(runtime,tx=>historicalPaymentBinding(tx,{...owner,environment:"live"},graph.payment))).rejects.toMatchObject({code:"VALIDATION_ERROR"});
+});
+
+test("installed rewrap batch uses the actual worker login, independent admission and confirmed per-row checkpoint",async()=>{
+  const {rotateInstalledVault}=await import("../../src/interfaces/operations");
+  const m=binding();await merchant(m);
+  const e=evidence(m,1,"vault");
+  const c:SecretContext={...m,app:"synthetic-app",purpose:"api",secretId:generateUuidV7(),credentialVersion:1};
+  const key=(n:number)=>Buffer.alloc(32,n).toString("base64"),salt=Buffer.alloc(32,4);
+  const old=parseEncryptionKeys({ENCRYPTION_KEY:key(1)}),rotated=parseEncryptionKeys({ENCRYPTION_KEYS:`2:${key(2)},1:${key(1)}`});
+  const burned=new Set<string>();
+  const authority:VaultAuthority={masterStatus:()=> "active",allowsSecret:()=>true,reserveNonce:async(f,n)=>{
+    const identity=f+n.toString("hex");if(burned.has(identity))return false;burned.add(identity);return true;
+  }};
+  const original=await sealSecret(old,salt,c,Buffer.from("synthetic only"),authority);
+  await committed(worker,tx=>stageVaultCredential(tx,c,change(e,"stage"),original,old,salt,authority));
+  await committed(worker,tx=>activateCredential(tx,m,"api",change(e,"activate")));
+  const databaseName=(await h!.client.query<{db:string}>("SELECT current_database() AS db")).rows[0]!.db;
+  let claims=0,checkpoints=0,admitted=false;
+  const journal={
+    async claim(){claims++;if(admitted)return "recovery_required" as const;admitted=true;return "new" as const;},
+    async checkpoint(){checkpoints++;return true;}
+  };
+  const approved={approvalRef:"test-authorized-rotation",epoch:"fixture-epoch",scope:m,databaseName,schema,roles,
+    config:rotated,salt,targetVersion:2,rows:[{context:c,evidence:e}],authority,journal,current:()=>({
+      permission:"vault:rewrap",approvalRef:"test-authorized-rotation",installationId:"fixture-installation",actor:"operator",app:c.app,scope:m,
+      databaseName,schema,workerRole:roles.credentialWorker,targetVersion:2,authorityVersion:1,approvalVersion:1,restoreEpoch:1,
+      epoch:"fixture-epoch",leaseId:"fixture-lease",purposes:["api"],restoreReady:true,writersFenced:true
+    })};
+  const request={approvalRef:approved.approvalRef,limit:1};
+  expect(await rotateInstalledVault(request)).toEqual({status:"unavailable",reason:"installed_worker_unavailable"});
+  // SET ROLE is insufficient: SESSION_USER must itself be the restricted worker.
+  expect(await rotateInstalledVault(request,{async withFencedBatch(_request,work){await work({...approved,database:worker});return true;}})).toEqual({status:"denied"});
+  expect(claims).toBe(0);
+  expect(await rotateInstalledVault(request,{async withFencedBatch(_request,work){await work({...approved,database:worker,current:()=>true});return true;}})).toEqual({status:"denied"});
+  expect(claims).toBe(0);
+  const password="SYNTHETIC_WORKER_LOGIN_039";
+  await h!.client.query(`ALTER ROLE "${roles.credentialWorker}" LOGIN PASSWORD '${password}'`);
+  const address=new URL(h!.databaseUrl);address.username=roles.credentialWorker;address.password=password;
+  const pool=new Pool({connectionString:address.toString(),max:1,connectionTimeoutMillis:5000});
+  const {trackPoolRemovals,closeSuiteResources}=await import("./pool-cleanup");
+  const removals=trackPoolRemovals(pool);
+  const db=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",database:pool,schema}));
+  try{
+    // Authority/fence/journal are synthetic test doubles, not an installed service.
+    const installed={async withFencedBatch(_request:import("../../src/infra/vault/rotation-batch").VaultRotationRequest,
+      work:(batch:import("../../src/infra/vault/rotation-batch").ApprovedVaultBatch)=>Promise<void>){await work({...approved,database:db});return true;}};
+    expect(await rotateInstalledVault(request,installed)).toEqual({status:"partial",rewrapped:1,alreadyCurrent:0,reviewRequired:0,
+      unknown:0,unprocessed:0,remaining:null,complete:false});
+    expect(claims).toBe(1);expect(checkpoints).toBe(1);expect(burned.size).toBe(2);
+    const current=await committed(worker,tx=>readRewrapCandidate(tx,c,[e]));
+    expect(current.keyVersion).toBe(2);
+    // An existing admission does not repeat encryption or claim coverage.
+    expect(await rotateInstalledVault(request,installed)).toEqual({status:"partial",rewrapped:0,alreadyCurrent:0,reviewRequired:1,
+      unknown:0,unprocessed:0,remaining:null,complete:false});
+    expect(checkpoints).toBe(1);expect(burned.size).toBe(2);
+    expect(await committed(worker,tx=>readRewrapCandidate(tx,c,[e]))).toEqual(current);
+  }finally{
+    try{await closeSuiteResources({label:"rotation-worker",database:db,pool,removals});}
+    finally{await h!.client.query(`ALTER ROLE "${roles.credentialWorker}" NOLOGIN PASSWORD NULL`);}
+  }
 });
