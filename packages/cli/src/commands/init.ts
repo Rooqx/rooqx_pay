@@ -53,6 +53,15 @@ RQXP_ENVIRONMENT=test
 RQXP_SCHEMA=rooqx_pay
 RQXP_APP_ORIGIN=http://127.0.0.1:3000
 # DATABASE_URL=
+# For the separate migration operator only (never configure an owner login in the running host):
+# RQXP_INSTALLATION_TARGET=
+# RQXP_MIGRATION_DATABASE_URL=
+# Separately provisioned operator CLI only, never a source of server authority:
+# RQXP_OPERATIONS_SOCKET=
+# RQXP_OPERATIONS_CA_FILE=
+# RQXP_OPERATIONS_CERT_FILE=
+# RQXP_OPERATIONS_KEY_FILE=
+# RQXP_OPERATIONS_SERVER_PIN=
 # RQXP_PROJECT_ID=
 # RQXP_INSTALLATION_ID=
 # RQXP_READINESS_NONCE=

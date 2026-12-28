@@ -6,7 +6,7 @@ try {
   const require = createRequire(import.meta.url);
   const local = JSON.parse(readFileSync(new URL("../package.json",import.meta.url),"utf8"));
   const cli = JSON.parse(readFileSync(join(dirname(dirname(require.resolve("@rooqx-pay/cli"))),"package.json"),"utf8"));
-  if (local.version !== cli.version || cli.name !== "@rooqx-pay/cli") throw Error();
+  if (local.name !== "rqxp" || local.version !== cli.version || cli.name !== "@rooqx-pay/cli") throw Error();
   const { runCli } = await import("@rooqx-pay/cli");
   process.exitCode = await runCli(process.argv.slice(2));
 } catch {

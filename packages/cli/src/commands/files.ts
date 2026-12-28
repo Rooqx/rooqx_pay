@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync, linkSync, openSync, closeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { exists, fail } from "./shared";
 
@@ -36,13 +36,35 @@ export function plan(root: string, changes: readonly Change[]): Planned[] {
 }
 /** Recheck each write; never replace an unrecognized file and never write through a symlink. */
 export function apply(root: string, planned: readonly Planned[]): void {
+  // Recheck the entire batch before creating even a parent directory. A local
+  // edit between preview/planning and apply should not produce a partial batch.
+  // Filesystems do not supply a transaction spanning multiple files; a later
+  // concurrent edit or interruption is still recoverable by a safe rerun.
+  for (const change of planned) {
+    const path=safePath(root,change.path), present=exists(path);
+    if(change.action==="create"?present:!present||
+       hash(readFileSync(path))!==(change.action==="update"?change.previous:hash(change.content)))
+      return fail("LOCAL_CONFLICT","A local file changed before sync. No files written.");
+  }
   for (const change of planned) {
     if (change.action === "unchanged") continue;
     const path = safePath(root, change.path);
     mkdirSync(dirname(path), { recursive: true });
     safePath(root, change.path);
     if (change.action === "create") {
-      writeFileSync(path, change.content, { flag: "wx", mode: 0o644 });
+      // Publish a complete file atomically without overwriting an intervening
+      // create. If staging or linking fails the destination was never partial.
+      const tmp = path + "." + randomUUID() + ".tmp";
+      let created=false;
+      try {
+        const fd=openSync(tmp,"wx",0o644);created=true;
+        try {writeFileSync(fd,change.content);}finally{closeSync(fd);}
+        safePath(root,change.path);
+        try {linkSync(tmp,path);}catch(error){
+          if ((error as NodeJS.ErrnoException).code==="EEXIST") return fail("LOCAL_CONFLICT","A local file changed during sync.");
+          throw error;
+        }
+      } finally { if (created && exists(tmp)) unlinkSync(tmp); }
     } else {
       if (!exists(path) || hash(readFileSync(path)) !== change.previous) fail("LOCAL_CONFLICT", "A local file changed during sync.");
       const tmp = path + "." + randomUUID() + ".tmp";

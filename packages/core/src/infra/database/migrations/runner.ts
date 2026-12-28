@@ -9,12 +9,14 @@ import { RooqxError } from "../../../foundation/errors";
 import {
   buildLocalSearchPathSql,
   createDatabaseClient,
+  getWrappedPgFailureKind,
   type DatabaseClient,
   type OwnedPgPoolConfig,
   type OwnedPoolOptions,
   type PgPoolLike
 } from "../client";
 import { runTransaction } from "../transaction";
+import { rolePreflightSql, validateInstallationRoles, type InstallationRoles } from "./grants";
 import {
   MIGRATION_HISTORY_TABLE,
   MIGRATION_SCHEMA_PLACEHOLDER,
@@ -109,6 +111,8 @@ export interface MigrationAuthority {
 export interface RunMigrationsOptions {
   readonly authority: MigrationAuthority;
   readonly migrations: readonly MigrationDefinition[];
+  /** Internal installation mapping: verify its role boundary even on a zero-pending replay. */
+  readonly installationRoles?: InstallationRoles | undefined;
   readonly lockTimeoutMs?: number | undefined;
   readonly statementTimeoutMs?: number | undefined;
   readonly operationId?: string | undefined;
@@ -380,6 +384,13 @@ export async function runMigrations(
     throw validationError();
   }
 
+  const installationRoles = options.installationRoles === undefined
+    ? undefined
+    : validateInstallationRoles(options.installationRoles);
+  // Only an authority bound to the same explicit owner can request installation policy checks.
+  if (installationRoles !== undefined && authorityRecord.expectedOwner !== installationRoles.owner) {
+    throw validationError();
+  }
   const specs = validateMigrationSequence(options.migrations);
   const lockTimeoutMs =
     options.lockTimeoutMs === undefined
@@ -432,6 +443,27 @@ export async function runMigrations(
         identity.currentUser,
         authorityRecord.expectedOwner
       );
+
+      // Role grants can drift after installation. Reuse the locked installation policy even
+      // when there are no pending migrations; a clean history alone cannot establish safety.
+      if (installationRoles !== undefined) {
+        const renderedPreflight = rolePreflightSql(installationRoles).replaceAll(
+          MIGRATION_SCHEMA_PLACEHOLDER,
+          authority.quotedSchema
+        );
+        assertTransactionalMigrationSql(renderedPreflight);
+        try {
+          await tx.db.executeQuery(CompiledQuery.raw(renderedPreflight));
+        } catch (error) {
+          // A definite SQL rejection of this fixed policy check occurs before COMMIT.
+          // Do not turn transport loss, cancellation or a conflicting transaction into a
+          // validation failure; the existing transaction outcome protocol must handle them.
+          if (getWrappedPgFailureKind(error) === "other_db_error") {
+            throw validationError();
+          }
+          throw error;
+        }
+      }
 
       const alreadyApplied = await readAndValidateAppliedHistory(
         tx,

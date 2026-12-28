@@ -1,6 +1,8 @@
 import { Pool, type Client, type PoolClient } from "pg";
 import { expect } from "vitest";
 import { installationMigrations } from "../../src/infra/database/migrations/004_privacy_storage";
+import { installationMigrations as throughV7 } from "../../src/infra/database/migrations/007_plan_bindings";
+import { installationMigrations as throughV6 } from "../../src/infra/database/migrations/006_plan_preparations";
 import { installationMigrations as throughV5 } from "../../src/infra/database/migrations/005_trial_conversion_authority";
 import { createInitialMigration } from "../../src/infra/database/migrations/001_init";
 import { createMigrationAuthority, runMigrations } from "../../src/infra/database/migrations/runner";
@@ -53,6 +55,13 @@ export async function installConversionSchema(h: PostgresHarness, schema: string
     await authority.close();
     await pool.end();
   }
+}
+
+/** B1 tests use v7; historical preparation and reservation fixtures remain v6. */
+export async function installBindingSchema(h:PostgresHarness,schema:string):Promise<void> {
+  const pool=ownerPool(h), authority=createMigrationAuthority({pool,schema,expectedOwner:roles.owner});
+  try {expect(await runMigrations({authority,migrations:throughV7(roles)})).toMatchObject({status:"applied"});}
+  finally {await authority.close();await pool.end();}
 }
 
 /** Executes synthetic SQL under a verified effective role and always resets the session afterward. */
@@ -152,4 +161,16 @@ export function hasInstallerLockPair(rows: readonly InstallerLockRow[], database
   const scoped = rows.filter(r => r.database_oid === databaseOid && r.classid === classid && r.objid === objid && r.objsubid === 1);
   return scoped.some(r => r.pid === holderPid && r.granted) &&
     scoped.some(r => r.pid === waiterPid && !r.granted && r.wait_event_type === "Lock" && r.wait_event === "advisory");
+}
+
+/** Explicit current v6 fixture; historical install and conversion fixtures stay pinned. */
+export async function installPreparationSchema(h: PostgresHarness, schema: string): Promise<void> {
+  const pool = ownerPool(h);
+  const authority = createMigrationAuthority({pool, schema, expectedOwner: roles.owner});
+  try {
+    expect(await runMigrations({authority, migrations: throughV6(roles), installationRoles: roles})).toMatchObject({status:"applied"});
+  } finally {
+    await authority.close();
+    await pool.end();
+  }
 }

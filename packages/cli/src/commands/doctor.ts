@@ -1,6 +1,7 @@
+import type { DoctorInstallationResult } from "@rooqx-pay/core/operations";
 import { guidanceCheck } from "./guidance";
 import type { Result } from "./shared";
-type Status = "pass" | "fail" | "unavailable";
+type Status = "pass" | "fail" | "unavailable" | "denied";
 type Check = {check:string;status:Status;detail:string};
 const cronSecretValid = (value: string) => Boolean(value && !/[\s\x00-\x1f\x7f]/.test(value) && value.length <= 512 && Buffer.byteLength(value) >= 32 && new Set(value).size >= 8);
 const canonical32 = (value: string) => {
@@ -89,7 +90,7 @@ function urlShape(value: string | undefined): Status {
     return loopback || u.searchParams.getAll("sslmode").length === 1 && u.searchParams.get("sslmode") === "verify-full" ? "pass" : "fail";
   } catch { return "fail"; }
 }
-export function doctor(cliRoot: string, env = process.env): Result {
+export function doctor(cliRoot: string, env = process.env, observed?:DoctorInstallationResult, installed=false): Result {
   const checks: Check[] = [];
   const add = (check:string,status:Status,detail:string) => checks.push({check,status,detail});
   const [major,minor] = process.versions.node.split(".").map(Number);
@@ -97,11 +98,27 @@ export function doctor(cliRoot: string, env = process.env): Result {
   add("database_configuration",urlShape(env.DATABASE_URL),"URL syntax and explicit remote verify-full posture only.");
   const schema = env.RQXP_SCHEMA ?? "rooqx_pay";
   add("schema_configuration",/^[a-z][a-z0-9_]{0,62}$/.test(schema) && !["public","information_schema"].includes(schema) && !schema.startsWith("pg_")?"pass":"fail","Schema identifier syntax only.");
-  add("connectivity","unavailable","No exported read-only installation probe.");
-  add("schema","unavailable","Installed migration history and checksum authority not exported.");
-  add("privileges","unavailable","Actual restricted role and grants not verified.");
+  if (installed) {
+    const checks=observed?.checks;
+    const byName=(name:string)=>checks?.find(c=>c.check===name);
+    for (const name of ["connectivity","runtime_identity","schema_owner","runtime_permissions","migration_history"] as const) {
+      const result=byName(name);
+      add(name,result?.status??"unavailable",result?.reason??"Explicit target and runtime credential required.");
+    }
+    add("schema",byName("schema_owner")?.status??"unavailable","Schema ownership only; see migration_history separately.");
+    add("privileges",byName("runtime_permissions")?.status??"unavailable","Bounded role, schema and protected history checks only.");
+  } else {
+    add("connectivity","unavailable","Use doctor --installed for explicit read-only database checks.");
+    add("schema","unavailable","Installed schema and checksum authority not inspected offline.");
+    add("privileges","unavailable","Actual restricted role and grants not verified.");
+  }
   const mode = env.RQXP_ENVIRONMENT;
-  add("mode",mode===undefined?"unavailable":mode==="test"||mode==="live"?"pass":"fail","Declared environment only, not proof of account scope.");
+  const declaredMode = mode===undefined?"unavailable":mode==="test"||mode==="live"?"pass":"fail";
+  if (installed) {
+    add("mode_configuration",declaredMode,"Declared environment syntax only.");
+    add("mode",declaredMode==="fail"?"fail":"unavailable","Installed mode requires independent account and environment authority.");
+    add("diagnostics_authority","unavailable","No installed scoped diagnostics authority; the database catalog checks do not authorize account, scheduler or recovery reads.");
+  } else add("mode",declaredMode,"Declared environment only, not proof of account scope.");
   add("account","unavailable","Verified installed account and readiness require public probe.");
   const providerKeys = ["STRIPE","PAYSTACK","FLUTTERWAVE"].flatMap(p=>[p+"_SECRET_KEY",p+"_WEBHOOK_SECRET",p+"_SECRET_KEY_PREVIOUS",p+"_WEBHOOK_SECRET_PREVIOUS"]);
   const configured = providerKeys.some(k=>env[k]!==undefined);
@@ -111,9 +128,15 @@ export function doctor(cliRoot: string, env = process.env): Result {
   add("admin_posture","unavailable","Generated scaffold disables admin; installed host policy cannot be inferred.");
   add("operator_secret_configuration",operatorSecretConfiguration(env),"Cron text and standalone decoded-key formats; visible operator/vault independence only. No authentication attempted.");
   add("scheduler_authentication","unavailable","Installed trusted recovery binding and authenticated routes not verified.");
-  add("last_successful_run","unavailable","No exported scoped health probe for CLI.");
-  add("keyring",keyring(env),"Syntax, canonical 32-byte material and distinct versions/keys only.");
+  const sweep=installed?observed?.sweep:undefined;
+  if(sweep?.status==="denied")add("last_successful_run","denied","Scoped sweep observation denied.");
+  else add("last_successful_run",sweep?.status??"unavailable",sweep?.reason??"No independently installed scoped sweep authority, qualified clock, restore lineage and transport. No scheduler health inference.");
+  const localKeyring=keyring(env);
+  if(installed){
+    add("keyring_configuration",localKeyring,"Syntax, canonical 32-byte material and distinct versions/keys only.");
+    add("keyring",localKeyring==="fail"?"fail":"unavailable","Installed eligibility, independent key versions and restore authority are not verified by syntax.");
+  }else add("keyring",localKeyring,"Syntax, canonical 32-byte material and distinct versions/keys only.");
   add("guidance",guidanceCheck(cliRoot),"Installed asset version and integrity.");
-  const status = checks.some(c=>c.status==="fail")?"CONFIG_INVALID":checks.some(c=>c.status==="unavailable")?"UNAVAILABLE":"OK";
+  const status = checks.some(c=>c.status==="fail")?"CONFIG_INVALID":checks.some(c=>c.status==="denied")?"FAILED":checks.some(c=>c.status==="unavailable")?"UNAVAILABLE":"OK";
   return {message:status==="OK"?"Checks passed.":"Some checks failed or could not be verified.",code:status,data:{checks}};
 }

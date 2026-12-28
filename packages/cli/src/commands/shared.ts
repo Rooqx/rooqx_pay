@@ -45,6 +45,30 @@ export function aligned(cwd: string, cliRoot: string): void {
     fail("VERSION_MISMATCH", "The matching core package must be installed in the project and CLI dependency tree.");
   }
 }
+/** Check the installed public operations export from both package consumers before any database I/O. */
+export function alignedOperations(cwd:string,cliRoot:string):void {
+  try {
+    for(const from of [cwd,cliRoot]){
+      const root=packageRoot("@rooqx-pay/core",from);
+      const entry=realpathSync(createRequire(join(from,"package.json")).resolve("@rooqx-pay/core/operations"));
+      if(entry!==join(root,"dist/operations.cjs"))return fail("VERSION_MISMATCH","Install the matching core operations package.");
+      // require.resolve only proves the CJS branch. The actual async CLI import
+      // uses ESM, so partial/misdirected exports must fail before launching I/O.
+      const metadata=readObject(join(root,"package.json"));
+      const map=metadata.exports as Record<string,unknown>|undefined;
+      const operation=map?.["./operations"] as Record<string,unknown>|undefined;
+      for(const [condition,artifact,declaration] of [["import","operations.js","operations.d.ts"],["require","operations.cjs","operations.d.cts"]] as const){
+        const branch=operation?.[condition] as Record<string,unknown>|undefined;
+        if(branch?.default!=="./dist/"+artifact||branch?.types!=="./dist/"+declaration)
+          return fail("VERSION_MISMATCH","Install the matching core operations package.");
+        for(const filename of [artifact,declaration]){
+          const file=join(root,"dist",filename);
+          if(!lstatSync(file).isFile()||realpathSync(file)!==file)return fail("VERSION_MISMATCH","Install the matching core operations package.");
+        }
+      }
+    }
+  } catch {return fail("VERSION_MISMATCH","Install the matching core operations package.");}
+}
 export function exists(file: string): boolean {
   try { lstatSync(file); return true; } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;

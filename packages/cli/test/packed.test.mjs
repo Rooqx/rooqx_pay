@@ -4,7 +4,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, rmSync, symlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+import { certificates, fixtureStore, clean, testDirectory } from "../../core/test/unit/operations-support-fixture.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -70,6 +72,52 @@ test("packed package contract (offline, actual archives)",async t=>{
       ok(npm);assert.equal(JSON.parse(npm.stdout).message,"0.0.0");
       const esm=run(process.execPath,["--input-type=module","-e",'import {runCli} from "rqxp"; import {runCli as scoped} from "@rooqx-pay/cli"; if(runCli!==scoped) process.exit(91); process.exitCode=await runCli(["--version","--json"]);'],cwd);ok(esm);assert.equal(JSON.parse(esm.stdout).code,"OK");
       const cjs=run(process.execPath,["-e",'const a=require("rqxp"),b=require("@rooqx-pay/cli"); if(a.runCli!==b.runCli) process.exit(91); a.runCli(["--version","--json"]).then(n=>process.exitCode=n);'],cwd);ok(cjs);
+    });
+    // Exercise the lazy SQLite import through the actual supported, installed
+    // operations host, not just module loading. Both formats must start a real
+    // authenticated Unix socket and both installed executable names must receive
+    // the scoped partial result. This deliberately has no DB attestation.
+    for(const format of ["esm","cjs"])await t.test(`packed ${format} authority starts and serves both authenticated launchers`,async()=>{
+      const root=testDirectory();
+      let host;
+      try{
+        const entry=join(cwd,"installed-operations-entry.mjs");
+        writeFileSync(entry,'export * from "@rooqx-pay/core/operations";\n');
+        const core=format==="esm"?await import(pathToFileURL(entry).href):createRequire(join(cwd,"package.json"))("@rooqx-pay/core/operations");
+        const cert=certificates(root),paths=fixtureStore(root,cert.peer,["doctor","doctor:runtime"]);
+        const socketDir=join(root,"socket");mkdirSync(socketDir,{mode:0o700});
+        const endpoint={socket:join(socketDir,"ops.sock"),version:"0.0.0",...cert.server};
+        const roles={owner:"packed_owner",runtime:"packed_runtime",credentialWorker:"packed_worker",reporting:"packed_report",cleanup:"packed_cleanup",reportingEnvironment:"test"};
+        let attestations=0;
+        host=await core.startInstalledOperationsHost(endpoint,paths,{
+          catalog:{target:{databaseName:"fixture",schema:"packed_authority",roles},
+            runtimeConnectionUrl:"postgres://packed_runtime:synthetic-only@127.0.0.1:1/fixture"},
+          async attest(){attestations++;return null;}
+        });
+        const extra={RQXP_OPERATIONS_SOCKET:endpoint.socket,RQXP_OPERATIONS_CA_FILE:join(cert.dir,"ca.pem"),
+          RQXP_OPERATIONS_CERT_FILE:join(cert.dir,"client.pem"),RQXP_OPERATIONS_KEY_FILE:join(cert.dir,"client.key"),
+          RQXP_OPERATIONS_SERVER_PIN:cert.serverPin};
+        for(const bin of ["rqxp","rooqx-pay"]){
+          const result=await new Promise((resolve,reject)=>{
+            const child=spawn(join(cwd,"node_modules/.bin",bin),["doctor","--installed","--json"],{cwd,env:{...env,...extra},stdio:["ignore","pipe","pipe"]});
+            let stdout="",stderr="";
+            const timer=setTimeout(()=>{child.kill("SIGKILL");reject(Error("packed authority CLI timed out"));},40000);
+            child.stdout.setEncoding("utf8").on("data",s=>stdout+=s);
+            child.stderr.setEncoding("utf8").on("data",s=>stderr+=s);
+            child.once("error",e=>{clearTimeout(timer);reject(e);});
+            child.once("close",status=>{clearTimeout(timer);resolve({status,stdout,stderr});});
+          });
+          assert.equal(result.status,3,result.stderr);
+          assert.equal(result.stderr,"");
+          const response=JSON.parse(result.stdout);
+          assert.equal(response.code,"UNAVAILABLE");
+          assert.equal(response.data.status,"partial");
+          assert.equal(response.data.checks.find(x=>x.check==="runtime")?.status,"pass");
+          assert.equal(response.data.checks.find(x=>x.check==="connectivity")?.status,"denied");
+          assert.ok(!result.stdout.includes("synthetic-only"));
+        }
+        assert.equal(attestations,2);
+      }finally{try{await host?.close();}finally{clean(root);}}
     });
     await t.test("strict args and private fail-closed unavailable authorities",()=>{
       const marker="SYNTHETIC_SECRET_MARKER_93";
@@ -144,6 +192,15 @@ try{
       check(cwd,[...args,"--url","https://example.invalid"],2,"INVALID_ARGUMENT");
       check(cwd,["webhook-test","--mode","test","--provider","stripe"],2,"INVALID_ARGUMENT");
       for(const provider of ["paystack","flutterwave"]){const value=check(cwd,["webhook-test","--fixture","--mode","test","--provider",provider],0,"OK");assert.equal(value.data.signed,204);assert.equal(value.data.invalid,401);assert.equal(value.data.live,400);assert.equal(value.data.externalRequests,0);}
+      for(const provider of ["stripe","paystack","flutterwave"]){
+        const value=check(cwd,["webhook-test","--fixture","--mode","test","--provider",provider],0,"OK");
+        for(const field of ["foreign","malformed","unknown"])assert.ok([400,401].includes(value.data[field]),field);
+        assert.equal(value.data.replay,409);
+        assert.equal(value.data.replayScope,"ephemeral exact fixture body only");
+        assert.equal(value.data.merchantEndpoint,"unavailable");
+        assert.equal(value.data.externalRequests,0);
+        if(provider==="flutterwave")assert.equal(value.data.authentication,"v3 static header, not body authentication");
+      }
     });
     await t.test("interrupt an in-flight fixture; awaited status and no secret diagnostics",async()=>{
       const mark=join(temp,"entered"),preload=join(temp,"interrupt.mjs");
@@ -163,6 +220,13 @@ const native=globalThis.fetch;globalThis.fetch=async (...args)=>{const response=
       function fixture(text,version="0.0.0"){patchFile(asset,text);patchFile(ref,reference);patchFile(meta,JSON.stringify({coreVersion:version,files:{"SKILL.md":digest(text),"references/example.md":digest(reference)}}));}
       try{
         fixture(first,"9.9.9");check(cwd,["skill:sync"],1,"VERSION_MISMATCH");
+        fixture(first);
+        const manifest=readFileSync(meta,"utf8");
+        for(const duplicate of [manifest.replace('"coreVersion":','"coreVersion":"9.9.9","coreVersion":'),
+          manifest.replace('"SKILL.md":','"SKILL.md":"'+digest("other")+'","SKILL.md":')]){
+          patchFile(meta,duplicate);check(cwd,["skill:sync","--preview"],1,"ASSET_INVALID");
+          assert.ok(!existsSync(join(cwd,".agents")));
+        }
         fixture(first);patchFile(asset,"corrupt");check(cwd,["skill:sync"],1,"ASSET_INVALID");
         check(cwd,["init","--yes","--framework","node","--provider","stripe"],1,"ASSET_INVALID");assert.ok(!existsSync(join(cwd,".agents")));
         fixture(first);rmSync(ref);check(cwd,["skill:sync"],1,"ASSET_INVALID");

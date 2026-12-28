@@ -2,7 +2,8 @@ import { readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { safePath, hash, plan, apply, summary } from "./files";
 import type { Change } from "./files";
-import { exists, fail, readObject, version } from "./shared";
+import { exists, fail, version } from "./shared";
+import { parseStringObject } from "./string-object";
 import type { Result } from "./shared";
 
 const manifestName = "manifest.json";
@@ -12,8 +13,13 @@ function assetName(name: string): boolean {
   return name === "SKILL.md" || /^references\/[A-Za-z0-9][A-Za-z0-9_.-]*\.md$/.test(name);
 }
 function manifest(file: string): Manifest {
-  if (lstatSync(file).size > 256_000) return fail("ASSET_INVALID", "Guidance manifest is too large.");
-  const value = readObject(file);
+  const stat=lstatSync(file);
+  if (!stat.isFile() || stat.size > 256_000) return fail("ASSET_INVALID", "Guidance manifest is not a bounded regular file.");
+  let value:Record<string,unknown>;
+  try {
+    const raw=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(readFileSync(file));
+    value=parseStringObject(raw,256_000);
+  } catch {return fail("ASSET_INVALID","Invalid or ambiguous guidance metadata.");}
   if (Object.keys(value).length !== 2 || typeof value.coreVersion !== "string" || !value.files ||
       typeof value.files !== "object" || Array.isArray(value.files)) return fail("ASSET_INVALID", "Invalid guidance metadata.");
   const files: Record<string, string> = {};

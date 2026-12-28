@@ -22,6 +22,16 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./operations": {
+      "import": {
+        "types": "./dist/operations.d.ts",
+        "default": "./dist/operations.js"
+      },
+      "require": {
+        "types": "./dist/operations.d.cts",
+        "default": "./dist/operations.cjs"
+      }
+    },
     "./types": {
       "import": {
         "types": "./dist/types.d.ts",
