@@ -60,6 +60,8 @@ function snapshot(cwd){
 }
 function fixtureGuidance(cwd){
   const skill=join(realpathSync(join(cwd,"node_modules/@rooqx-pay/cli")),"skill");
+  // Replace only this fresh consumer's installed copy, never a store hardlink.
+  rmSync(skill,{recursive:true});mkdirSync(skill);
   const source="# Synthetic guidance only\n";
   writeFileSync(join(skill,"SKILL.md"),source,{flag:"wx"});
   writeFileSync(join(skill,"manifest.json"),JSON.stringify({coreVersion:"0.0.0",files:{"SKILL.md":digest(source)}}),{flag:"wx"});
@@ -98,11 +100,12 @@ test("Correction 01: actual offline-packed consumer regressions",async t=>{
     for(const name of ["core","cli","rqxp"])ok(run("pnpm",["pack","--pack-destination",packs],join(repo,"packages",name)));
     const nextRoot=realpathSync(join(repo,"apps/playground/node_modules/next")),nextEnv=realpathSync(join(nextRoot,"../@next/env"));
     for(const [dir,file] of [[nextRoot,"next-15.5.31.tgz"],[nextEnv,"next-env-15.5.31.tgz"]])ok(run("tar",["--format=ustar","--hard-dereference","-czf",join(packs,file),"--transform","s,^\\.,package,","-C",dir,"."],temp));
-    const cwd=install("next-collision",true);
-    fixtureGuidance(cwd);
+    const collision=install("next-collision",true);
+    fixtureGuidance(collision);
     const marker="SYNTHETIC_SECRET_MARKER_93";
     const args=["init","--provider","stripe"];
     await t.test("app and src/app route collisions fail closed without any writes in preview or execution",()=>{
+      const cwd=collision;
       for(const prefix of ["","src/"]){
         const app=prefix+"app";
         const cases=[
@@ -138,6 +141,7 @@ test("Correction 01: actual offline-packed consumer regressions",async t=>{
       }
     });
     await t.test("symlink route ambiguity and actual file preservation",()=>{
+      const cwd=collision;
       const outside=join(temp,"outside");mkdirSync(outside);put(outside,"route.ts","unchanged");
       mkdirSync(join(cwd,"app/api/pay"),{recursive:true});
       symlinkSync(outside,join(cwd,"app/api/pay/[...existing]"),"dir");
@@ -146,6 +150,7 @@ test("Correction 01: actual offline-packed consumer regressions",async t=>{
       assert.deepEqual(snapshot(cwd),before);assert.equal(readFileSync(join(outside,"route.ts"),"utf8"),"unchanged");
       rmSync(join(cwd,"app"),{recursive:true,force:true});
     });
+    const cwd=install("next-real-guidance",true);
     await t.test("unrelated routes and identical generated rerun; real Next route order",()=>{
       put(cwd,"app/(shop)/api/orders/route.ts","existing");
       put(cwd,"app/shop/[id]/page.tsx","existing");

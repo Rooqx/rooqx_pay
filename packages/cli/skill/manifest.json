@@ -1,0 +1,10 @@
+{
+  "coreVersion": "0.0.0",
+  "files": {
+    "SKILL.md": "903a3544ceb87a2c5da4c1f2c639cb60b21830c1ca5865e2145f817cf03b38d0",
+    "references/installation.md": "b1b0d52a4d3c4e232b14025e6472bc5c3192ecd021518ecc8f9d995a2733c041",
+    "references/receipts.md": "4b73fcc6229d55705255763fb0e4a920c9dcf44e1d298d2c3731811bef3f4626",
+    "references/recovery.md": "3dedba4bcdfad6f7cebce326f27f14a44e74e3854c828aafb9d0da561d1a0770",
+    "references/store.md": "09fe390b3e94d0159730ff849c6af06761ee7a581ea0c0b4455d669e45f78660"
+  }
+}
