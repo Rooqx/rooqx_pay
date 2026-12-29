@@ -161,7 +161,7 @@ test("packed package contract (offline, actual archives)",async t=>{
       writeFileSync(join(cwd,"rqxp.scheduler.ts"),"existing");
       check(cwd,args,1,"LOCAL_CONFLICT");assert.ok(!existsSync(join(cwd,"rqxp.server.ts")));rmSync(join(cwd,"rqxp.scheduler.ts"));
       const r=check(cwd,args,0,"OK",{extra:{DATABASE_URL:"SYNTHETIC_SECRET_MARKER_93",STRIPE_SECRET_KEY:"SYNTHETIC_SECRET_MARKER_93"}});
-      assert.equal(r.data.guidance,"unavailable");
+      assert.equal(r.data.guidance,"pass");
       for(const {path} of r.data.changes)assert.ok(!readFileSync(join(cwd,path),"utf8").includes("SYNTHETIC_SECRET_MARKER_93"));
       assert.ok(check(cwd,args,0,"OK").data.changes.every(x=>x.action==="unchanged"));
       const file=join(cwd,"rqxp.server.ts"),original=readFileSync(file,"utf8");
@@ -213,8 +213,17 @@ const native=globalThis.fetch;globalThis.fetch=async (...args)=>{const response=
       finally{if(child.exitCode===null)child.kill("SIGKILL");}
     });
     await t.test("guidance missing, tampered, mixed, safe sync, preview, mirror, local edits and retry",()=>{
-      check(cwd,["skill:sync"],3,"UNAVAILABLE");
+      // Negative fixtures must not mutate a consumer containing actual installed guidance.
+      const cwd=install("guidance-negative");
       const installed=join(realpathSync(join(cwd,"node_modules/@rooqx-pay/cli")),"skill");
+      rmSync(installed,{recursive:true});
+      mkdirSync(join(installed,"references"),{recursive:true});
+      check(cwd,["skill:sync"],3,"UNAVAILABLE");
+      const absent=install("guidance-absent-init");
+      rmSync(join(realpathSync(join(absent,"node_modules/@rooqx-pay/cli")),"skill"),{recursive:true});
+      assert.equal(check(absent,["doctor"],3,"UNAVAILABLE").data.checks.find(c=>c.check==="guidance").status,"unavailable");
+      assert.equal(check(absent,["init","--yes","--framework","node","--provider","stripe"],0,"OK").data.guidance,"unavailable");
+      assert.ok(!existsSync(join(absent,".agents")));
       const asset=join(installed,"SKILL.md"),meta=join(installed,"manifest.json"),ref=join(installed,"references/example.md");
       const first="# Synthetic skill v1\n",second="# Synthetic skill v2\n",reference="# Synthetic reference\n";
       function fixture(text,version="0.0.0"){patchFile(asset,text);patchFile(ref,reference);patchFile(meta,JSON.stringify({coreVersion:version,files:{"SKILL.md":digest(text),"references/example.md":digest(reference)}}));}
@@ -230,6 +239,9 @@ const native=globalThis.fetch;globalThis.fetch=async (...args)=>{const response=
         fixture(first);patchFile(asset,"corrupt");check(cwd,["skill:sync"],1,"ASSET_INVALID");
         check(cwd,["init","--yes","--framework","node","--provider","stripe"],1,"ASSET_INVALID");assert.ok(!existsSync(join(cwd,".agents")));
         fixture(first);rmSync(ref);check(cwd,["skill:sync"],1,"ASSET_INVALID");
+        fixture(first);const undeclared=join(installed,"references/undeclared.md");
+        writeFileSync(undeclared,"undeclared");check(cwd,["skill:sync"],1,"ASSET_INVALID");rmSync(undeclared);
+        assert.ok(!existsSync(join(cwd,".agents")));
         fixture(first);check(cwd,["skill:sync","--preview","--mirror"],0,"OK");assert.ok(!existsSync(join(cwd,".agents")));
         const initPreview=check(cwd,["init","--preview","--framework","node","--provider","stripe"],0,"OK");assert.equal(initPreview.data.guidance,"pass");assert.ok(initPreview.data.changes.some(c=>c.path===".agents/skills/rooqx-pay/SKILL.md"));assert.ok(!existsSync(join(cwd,".agents")));
         const target=join(cwd,".agents/skills/rooqx-pay/SKILL.md"),mirror=join(cwd,".claude/skills/rooqx-pay/SKILL.md");
