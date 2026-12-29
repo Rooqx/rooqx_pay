@@ -7,7 +7,9 @@
     "build": "next build",
     "lint": "tsc --noEmit",
     "dev": "next dev --hostname 127.0.0.1",
-    "start": "next start --hostname 127.0.0.1"
+    "start": "next start --hostname 127.0.0.1",
+    "test:merchant": "node --test test/store.test.ts test/return-intent.test.ts",
+    "worker:once": "node app/store/worker.ts"
   },
   "dependencies": {
     "@rooqx-pay/core": "workspace:*",
