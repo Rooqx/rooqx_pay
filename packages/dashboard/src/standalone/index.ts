@@ -1,4 +1,3 @@
-/** Reserved opt-in admin UI. Fail closed until RFC-006 is implemented. */
-export function standaloneAdminUI(): never {
-  throw new Error("Standalone admin UI is not implemented in Slice 0.");
-}
+"use client";
+export {standaloneAdminUI} from "./ui";
+export type {StandaloneConfig} from "./ui";

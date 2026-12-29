@@ -420,11 +420,11 @@ test("real Node mount and real Hono host mount are reachable; GET does not send"
   const proof=await proofFrom(created.checkoutUrl);
   const started=await fetch(created.checkoutUrl+"/start",{method:"POST",headers:{origin,"content-type":"application/x-www-form-urlencoded"},body:"proof="+proof,redirect:"manual"});
   expect(started.status).toBe(303);expect(sendCount-b).toBe(1);
-  // Use the frozen workspace's Hono dependency from the standalone host,
-  // not a new core dependency or a fake route-table assertion.
+  // Use the core-owned Hono test dependency for a real host mount,
+  // never a production dependency or a fake route-table assertion.
   const {createRequire}=await import("node:module");
   const require=createRequire(import.meta.url);
-  const {Hono}=require("../../../../../apps/standalone/node_modules/hono") as {Hono:new()=>import("../../../src/types").HonoMount&
+  const {Hono}=require("hono") as {Hono:new()=>import("../../../src/types").HonoMount&
     {route(path:string,app:import("../../../src/types").HonoMount):unknown;fetch(request:Request):Promise<Response>}};
   const hostApp=new Hono();hostApp.route("/api/pay",pay.honoHandler(new Hono()));
   const second=await create();

@@ -1,6 +1,6 @@
 # @rooqx-pay/dashboard — embedded administration
 
-The package exports a client React component for a merchant's **existing authenticated host application**. It uses the installed Task 037 shared server-side Admin API and does not create a billing worker, login session, credential store, or provider client. The standalone subpath is unchanged and remains fail-closed until Task 040.
+The package exports a client React component for a merchant's **existing authenticated host application**. It uses the installed Task 037 shared server-side Admin API and does not create a billing worker, login session, credential store, or provider client. The opt-in standalone subpath is a separate SPA for the same shared Admin API; the embedded component retains its host-owned authorization contract.
 
 ## Mount inside your authenticated application
 
@@ -78,4 +78,123 @@ The last three are core regression gates. Dashboard tests use Vitest for transpo
 
 ## Downstream boundaries
 
-Tasks 040/042 own standalone serving/login and playground/store integration; 043 owns runtime compatibility; 045 owns integrated Slice 4 exit, operational/legal/provider/deployment gates. This embedded package does not solve those. Keep B037-02 through B037-09, B036-02 through B036-05 and outstanding B035/Option B boundaries, as recorded in integrated handoff. No launch qualification or protected-source changes.
+Task 040 adds standalone serving/login; Task 042 owns playground/store integration; 043 owns runtime compatibility; 045 owns integrated Slice 4 exit, operational/legal/provider/deployment gates. This embedded package does not solve those. Keep B037-02 through B037-09, B036-02 through B036-05 and outstanding B035/Option B boundaries, as recorded in integrated handoff. No launch qualification or protected-source changes.
+
+
+## Standalone installation (Task 040)
+
+Use the production-built app in `apps/standalone`, not an embedded host login.
+The standalone package export is a dedicated browser root with explicit configuration
+(`standaloneAdminUI({mode:"standalone",environment:"test"})`). Missing or invalid
+configuration throws; disabled mode serves only the unconfigured screen.
+It requires the Task 040 service's exact same-origin `/api/pay/admin/` mount
+and non-bearer `X-RQXP-Session-Revision` response/request contract. Do not mount
+multiple standalone roots or mix this bundle into an embedded host. Its scoped
+transport is compiled only into the standalone export; the root package remains
+unchanged. Both module formats and the separate stylesheet are built locally.
+
+The shell explicitly verifies a session or uses the core login challenge, submits
+the transient installation secret to the same-origin login/reauth endpoint and
+never stores it in JS storage. The server sets the HttpOnly cookie. Reauth,
+sign-out and revoke-all require deliberate confirmation; revocation uses a stable
+UUIDv7 and the allowlisted compromise reason. The role and test/live label come
+from the validated shared session, not a browser-selected environment. On a cookie
+replacement, the server refuses old revision requests before calling core; a
+process restart likewise forces verification. The guard is not a credential and
+does not grant authority. Core still checks every action, current installation,
+actor, cookie, Origin, fetch metadata, proof, and role. In-flight UI work is
+aborted on scope change, page hiding, expiry or access denial. Sibling tabs receive
+only invalidation messages; a ten-second active-session check detects external
+revocation even without a broadcast. No browser-side retry of commands.
+Reconcile an ambiguous action using the installed records before deciding to replay
+it; a new session is not a continuation of the prior intent book.
+
+### Run with an existing installed database
+
+1. Use Node 24 and pnpm 11.25.0. Run `pnpm install --frozen-lockfile` and
+   `pnpm --filter @rooqx-pay/standalone... build`.
+2. Export the runtime-only values from root `.env.example` manually or via your
+   secret manager. Start with `RQXP_ADMIN_MODE=disabled` (no DB required for
+   disabled smoke), `PORT=3001` and matching `RQXP_APP_ORIGIN`.
+3. Provision the installation using the existing approved migration/restore process.
+   Supply the **restricted runtime** DATABASE_URL, exact RQXP_SCHEMA, RQXP_PROJECT_ID,
+   RQXP_INSTALLATION_ID and current RQXP_READINESS_NONCE from that installed scope.
+   Do not use the PostgreSQL bootstrap/migration user. No startup DDL, readiness
+   activation, provider registration, cleanup or recovery worker is installed here.
+4. Explicitly select `RQXP_ADMIN_MODE=standalone`. Use a separate high-entropy
+   `ROOQX_ADMIN_SECRET` (32–128 random bytes in canonical base64url/base64 or hex;
+   e.g. generate locally using `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"`).
+   Handle the value privately, not as a shell argument, log, build argument,
+   client configuration or checked-in file. Set `RQXP_ADMIN_SECRET_VERSION=1`
+   initially and **increase monotonically** on replacement using the installed
+   operational process. Do not roll back to an old key/version.
+5. For local test only: `NODE_ENV=development`, `RQXP_DEPLOYMENT=local`,
+   `RQXP_ENVIRONMENT=test`, `RQXP_BIND=127.0.0.1`, matching loopback HTTP origin.
+   Run `pnpm --filter @rooqx-pay/standalone start`, visit its exact origin and sign in.
+   Local preview instead uses `RQXP_ADMIN_MODE=local_preview`, no admin/provider
+   credentials, actual direct loopback socket and no writes. Preview does not
+   enable entitlement reads that could schedule repair.
+6. Deployed mode: `NODE_ENV=production`, `RQXP_DEPLOYMENT=deployed`,
+   exact HTTPS `RQXP_APP_ORIGIN`, explicit mode and environment. Supply runtime
+   mounted TLS files via `RQXP_TLS_KEY_FILE` and `RQXP_TLS_CERT_FILE` (readable
+   by non-root). Default bind is 127.0.0.1; use 0.0.0.0 only behind an approved
+   network perimeter with direct TLS and correct Host. No forwarding headers are
+   trusted; reverse-proxy TLS termination and multi-instance deployment require
+   separately verified network/affinity integration. Do not send provider,
+   checkout, vault or cron keys to this process. Core refuses unsupported provider
+   environment keys rather than silently qualifying them. Standalone does not
+   expose checkout, cron or webhook routes.
+
+The public `/healthz` is liveness only (minimal status), not DB readiness or
+provider health. Use the authenticated Admin API health and installation readiness
+for operational checks. Configuration failures print only a generic startup
+message; no request, cookie, secret or diagnostic dump is emitted. SIGINT/SIGTERM
+stop admission, drain up to ten seconds, close remaining connections and the
+SDK-owned pool. An interrupted response does not undo an already committed command.
+
+### Local Compose / container
+
+The Compose configuration is for **Linux local development only**: PostgreSQL 16
+binds its configured POSTGRES_PORT to 127.0.0.1 and keeps its named volume.
+PostgreSQL receives exactly POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB from
+Compose, not the application environment. The standalone service uses host
+networking so the shared core's direct-loopback HTTP policy is genuinely satisfied,
+not bypassed via a bridge or spoofed forwarding header. Host networking on other
+hosts is not a verified support target. Pick unused ports and a unique project
+name before starting. Use a disposable runtime-only env file outside the repo
+or environment variables: `docker compose --project-name rqxp040_local --env-file /private/local.env up --build`.
+The default is disabled; a fresh volume does not contain an installed runtime or
+ready scope. Provision independently before enabling access. For deployment build
+`docker build -f apps/standalone/Dockerfile -t rqxp-standalone:local .` and
+run with runtime settings, direct HTTPS and mounted TLS files. The image uses
+only the compiled server, bundled assets and production core dependency graph;
+no workspace source, dev store or environment files are copied into the final stage.
+
+Rollback: stop the standalone service or set mode disabled and restart; preserve
+the database volume and independent installation authorities. Do not run
+`down -v` unless disposing of your own explicitly synthetic fixture. Do not
+reuse an old secret version. To roll back app code, use the last independently
+reviewed image against the same compatible schema and current secret version.
+
+### Verification and boundaries
+
+`pnpm --filter @rooqx-pay/standalone test` exercises the built listener with
+disabled/default, unsafe preview, wrong Origin/forwarding metadata and no proof
+negative controls. `pnpm --filter @rooqx-pay/dashboard test` covers transport
+and retains embedded tests. The packed consumer preparation script generates
+ESM/CJS bundles and rejects invalid configuration. Under a real isolated PG16
+fixture, run `node apps/standalone/test/installed-session.mjs` with
+RQXP_040_FIXTURE=synthetic and the installed fixture env (ports 30400–30402,
+database name prefix rqxp040_). It rotates the fixture secret epoch intentionally;
+discard only that synthetic installation afterwards. Browser harnesses:
+`packages/dashboard/test/standalone/browser.mjs` (mocked protocol, packed both
+formats) and `apps/standalone/test/browser.mjs` (actual production asset smoke).
+Set RQXP_BROWSER_MODULE to a local Playwright module, RQXP_CHROMIUM to its actual
+executable and provide output directories. Mocked protocol is not transaction
+evidence. See the review handoff for actual executed/blocked gates.
+
+Credential validation still requires installed independent credential evidence;
+credential mutation, protected exports, bank retries, live rail dispatch and
+independent cleanup/restore are not qualified by this app. Runtime matrix,
+provider, deployment, privacy and full Slice 4 verification are deferred to
+043/045 and separate operator authorities. No release or live-provider approval.

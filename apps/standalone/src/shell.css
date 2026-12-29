@@ -1,0 +1,4 @@
+#root .rqxp-standalone {max-width:1200px;margin:24px auto;padding:0 12px;display:grid;gap:16px}
+#root .rqxp-standalone .rqxp-gate {padding:16px 24px}
+#root .rqxp-standalone .rqxp-form {align-items:center}
+#root .rqxp-standalone .rqxp-form label {max-width:480px}
