@@ -1,15 +1,49 @@
 services:
   postgres:
     image: postgres:16
-    env_file: .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: ${POSTGRES_DB:?required}
     ports:
-      - '127.0.0.1:5432:5432'
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rooqx} -d ${POSTGRES_DB:-rooqx_pay}"]
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 5s
       timeout: 3s
       retries: 10
+  standalone:
+    build:
+      context: .
+      dockerfile: apps/standalone/Dockerfile
+    # Host networking is required for the core's direct loopback HTTP policy.
+    # Linux local development only; never publish this listener through a proxy.
+    network_mode: host
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: ${PORT:-3001}
+      RQXP_BIND: '127.0.0.1'
+      RQXP_ADMIN_MODE: ${RQXP_ADMIN_MODE:-disabled}
+      RQXP_ENVIRONMENT: test
+      RQXP_DEPLOYMENT: local
+      RQXP_APP_ORIGIN: ${RQXP_APP_ORIGIN:-http://127.0.0.1:3001}
+      DATABASE_URL: ${DATABASE_URL:-}
+      RQXP_SCHEMA: ${RQXP_SCHEMA:-rooqx_pay}
+      RQXP_PROJECT_ID: ${RQXP_PROJECT_ID:-}
+      RQXP_INSTALLATION_ID: ${RQXP_INSTALLATION_ID:-}
+      RQXP_READINESS_NONCE: ${RQXP_READINESS_NONCE:-}
+      ROOQX_ADMIN_SECRET: ${ROOQX_ADMIN_SECRET:-}
+      RQXP_ADMIN_SECRET_VERSION: ${RQXP_ADMIN_SECRET_VERSION:-1}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    stop_grace_period: 20s
 volumes:
   postgres-data:

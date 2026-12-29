@@ -1,12 +1,14 @@
-import { serve } from "@hono/node-server";
-import { Hono } from "hono";
-import type { Environment } from "@rooqx-pay/core/types";
-
-const app = new Hono();
-// Wiring points for createPay() and standaloneAdminUI() remain deferred until their slices.
-const environment: Environment = "test";
-app.get("/healthz", (c) => c.json({ status: "scaffold", environment }));
-app.all("*", (c) => c.json({ error: "Payment and admin endpoints are unavailable in Slice 0." }, 503));
-const port = Number(process.env.PORT ?? 3001);
-if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid PORT");
-serve({ fetch: app.fetch, port, hostname: "0.0.0.0" });
+import {settings} from "./config";
+import {createStandaloneServer} from "./server";
+try {
+  const config=settings(process.env);
+  const service=createStandaloneServer(config,new URL("./assets/",import.meta.url));
+  service.server.on("error",()=>{console.error("Standalone listener unavailable");void service.close().finally(()=>{process.exitCode=1;});});
+  service.server.listen(config.port,config.hostname,()=>console.log("Standalone listener ready"));
+  for(const signal of ["SIGTERM","SIGINT"] as const)process.once(signal,()=>{
+    void service.close().catch(()=>{console.error("Standalone shutdown incomplete");process.exitCode=1;});
+  });
+} catch {
+  // Configuration and TLS errors may contain paths or credential material.
+  console.error("Standalone startup refused");process.exitCode=1;
+}

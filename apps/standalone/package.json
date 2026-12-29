@@ -4,18 +4,20 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "tsup src/index.ts --format esm --target node22 --clean",
+    "build": "tsup src/index.ts --format esm --target node22 --clean && tsup --config tsup.client.config.ts",
     "lint": "tsc --noEmit",
     "start": "node dist/index.js",
-    "dev": "tsx src/index.ts"
+    "dev": "pnpm build && pnpm start",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@rooqx-pay/core": "workspace:*",
-    "@rooqx-pay/dashboard": "workspace:*",
-    "@hono/node-server": "^1.19.0",
-    "hono": "^4.10.0"
+    "@rooqx-pay/core": "workspace:*"
   },
   "devDependencies": {
-    "tsx": "^4.20.0"
+    "@rooqx-pay/dashboard": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0"
   }
 }

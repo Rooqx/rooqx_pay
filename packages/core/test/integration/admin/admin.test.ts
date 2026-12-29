@@ -161,7 +161,7 @@ test("T28 default disabled, unknown route, host callback errors, Boolean and vie
   expect(await q.json()).toMatchObject({items:[{id:paymentId,amountMinor:"100",currency:"USD"}]});
   expect((await write(embedded,"refunds",{commandId:id(),reason,customerId,paymentId,amountMinor:"1"},"fake")).status).toBe(403);
   const require=createRequire(import.meta.url);
-  const {Hono}=require("../../../../../apps/standalone/node_modules/hono") as {Hono:new()=>import("../../../src/types").HonoMount&
+  const {Hono}=require("hono") as {Hono:new()=>import("../../../src/types").HonoMount&
     {route(path:string,app:unknown):unknown;request(input:Request):Promise<Response>}};
   const app=new Hono();app.route("/api/pay",embedded.honoHandler(new Hono()));
   expect((await app.request(new Request(route("health")))).status).toBe(200);
@@ -474,7 +474,7 @@ test("both standalone and actual embedded mounted writes share authorization and
     "x-rqxp-admin":"1","x-rqxp-csrf":csrf},body:JSON.stringify(v2)});
   expect(node.status).toBe(200);
   const require=createRequire(import.meta.url);
-  const {Hono}=require("../../../../../apps/standalone/node_modules/hono") as {Hono:new()=>import("../../../src/types").HonoMount&
+  const {Hono}=require("hono") as {Hono:new()=>import("../../../src/types").HonoMount&
     {route(path:string,app:unknown):unknown;request(input:Request):Promise<Response>}};
   const app=new Hono();app.route("/api/pay",embedded.honoHandler(new Hono()));
   const hono=await app.request(postReq("credits/adjust",v2,csrf));expect(hono.status).toBe(200);
