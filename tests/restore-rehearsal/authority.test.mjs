@@ -1,0 +1,40 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {mkdtempSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {randomBytes} from "node:crypto";
+import {DrillAuthority} from "../../packages/core/test/integration/rqxp044-restore/authority.ts";
+test("provider approval survives reopening; mutation, replay and conflicting recipient identities fail",()=>{
+  const folder=mkdtempSync(join(tmpdir(),"rqxp044-test-"));
+  const key=randomBytes(32),file=join(folder,"authority.sqlite");
+  try{
+    let a=new DrillAuthority(file,key);
+    const terms={amount:"250",currency:"USD"},proof={capture:"synthetic-test",recorded:1};
+    assert.throws(()=>a.confirm("one",terms,proof));
+    a.admit("one",terms);const signed=a.confirm("one",terms,proof);
+    assert.throws(()=>a.confirm("one",terms,proof));
+    a.recordDecision("revoked",{version:1,status:"revoked"});
+    assert.throws(()=>a.recordDecision("revoked",{version:1,status:"verified"}));
+    a.fulfill("order",{receipt:"one"});a.deliver("event",{delivery:"one"});
+    assert.equal(a.reserveNonce("fingerprint",Buffer.alloc(12,7)),true);
+    a=new DrillAuthority(file,key);
+    assert.deepEqual(a.read("one",terms),proof);
+    assert.deepEqual(a.readDecision("revoked"),{version:1,status:"revoked"});
+    assert.throws(()=>a.readDecision("missing"));
+    assert.throws(()=>a.read("one",terms,{...signed,body:signed.body+" "}));
+    assert.throws(()=>a.read("one",{...terms,amount:"251"}));
+    assert.throws(()=>a.read("absent",terms));
+    assert.doesNotThrow(()=>a.assertFulfilled("order",{receipt:"one"}));
+    assert.doesNotThrow(()=>a.assertDelivered("event",{delivery:"one"}));
+    assert.throws(()=>a.assertFulfilled("order",{receipt:"different"}));
+    assert.throws(()=>a.assertDelivered("event",{delivery:"different"}));
+    assert.throws(()=>a.assertFulfilled("missing",{receipt:"one"}));
+    assert.throws(()=>a.assertDelivered("missing",{delivery:"one"}));
+    assert.throws(()=>a.fulfill("order",{receipt:"different"}));
+    assert.throws(()=>a.deliver("event",{delivery:"different"}));
+    a.fulfill("order",{receipt:"one"});a.deliver("event",{delivery:"one"});
+    assert.equal(a.reserveNonce("fingerprint",Buffer.alloc(12,7)),false);
+    assert.deepEqual(a.counts(),{admissions:1,observations:1,receipts:1,deliveries:1,nonces:1});
+  } finally {key.fill(0);rmSync(folder,{recursive:true,force:true});}
+});
