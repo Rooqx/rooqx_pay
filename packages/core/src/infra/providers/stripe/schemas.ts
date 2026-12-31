@@ -16,7 +16,7 @@ export const charge = z.object({ ...base, ...money, object: z.literal("charge"),
 export const intent = z.object({ ...base, ...money, object: z.literal("payment_intent"), livemode: z.boolean(), status: z.string(), amount_received: integer, customer: opaqueId.nullable().optional(),
   latest_charge: z.union([charge, opaqueId]).nullable() });
 export const session = z.object({ ...base, object: z.literal("checkout.session"), livemode: z.boolean(), mode: z.enum(["payment", "subscription"]),
-  client_reference_id: z.string().nullable(), currency: z.string().nullable(), amount_total: integer.nullable(), status: z.string(),
+  expires_at: timestamp.optional(), client_reference_id: z.string().nullable(), currency: z.string().nullable(), amount_total: integer.nullable(), status: z.string(),
   payment_status: z.string(), payment_intent: z.union([intent, opaqueId]).nullable(), subscription: opaqueId.nullable(),
   invoice: opaqueId.nullable(), customer: opaqueId.nullable(), url: z.string().nullable() });
 export const price = z.object({ id: opaqueId, object: z.literal("price"), livemode: z.boolean(), metadata, currency: z.string(), unit_amount: integer,

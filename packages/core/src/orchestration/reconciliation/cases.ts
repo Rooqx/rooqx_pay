@@ -1,3 +1,4 @@
+import {casePartition} from "./ownership";
 import { caseHistoryLookupUnsupported } from "../../domain/payments/cases";
 import { generateUuidV7 } from "../../infra/database/uuid";
 import type { RepairScope, RepairTx } from "./leases";
@@ -8,7 +9,7 @@ import type { RepairScope, RepairTx } from "./leases";
  */
 export async function followUpLocalCase(tx:RepairTx,scope:RepairScope,caseId:string,destination:string,providerRevisit=false):Promise<"review"|"revisit"|"later"|"stale"> {
   const row=await tx.db.selectFrom("adjustment_cases").selectAll().where("project_id","=",scope.projectId)
-    .where("environment","=",scope.environment).where("id","=",caseId).forUpdate().executeTakeFirst();
+    .where("environment","=",scope.environment).where("id","=",caseId).where(casePartition("adjustment_cases",scope.checkoutOwner)).forUpdate().executeTakeFirst();
   if(!row || !["open","review"].includes(row.state) || row.resolution!==null) return "stale";
   // Do not overwrite an active Task 030 observation claim.
   const now=await tx.readClockTimestamp();

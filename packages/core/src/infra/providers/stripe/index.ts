@@ -300,7 +300,17 @@ export function stripe(options?: StripeOptions): ProviderAdapter & { parseAndVer
       ...(principal ? { amount: principal } : {}) }, expectation(r, "payment"));
     if (o.outcome !== "mismatch" && valid && source === "api_read" && d.mode === "payment" && d.payment_status === "paid" && expandedIntent)
       return paymentEvidence(r, expandedIntent, expectedCustomer, d.id);
-    return { ...result(o), ...(source === "mutation_reply" && o.outcome !== "mismatch" && d.url ? { hostedUrl: url(d.url, true) } : {}) };
+    const hostedUrl = source === "mutation_reply" && o.outcome !== "mismatch" && d.url ? url(d.url, true) : undefined;
+    // Keep the legacy URL result compatible. A future deployed owner must require this
+    // separate scoped expiry evidence, not infer a lifetime from local session expiry.
+    const checkoutInitiation = hostedUrl && !r.plan && r.environment === "test" &&
+      r.region === "US" && r.method === "card" && r.amount.currency === "USD" &&
+      d.mode === "payment" && d.livemode === false && d.status === "open" && d.payment_status === "unpaid" &&
+      expectedCustomer !== undefined && d.customer === expectedCustomer &&
+      /^cs_[A-Za-z0-9_]{1,120}$/.test(d.id) && o.outcome === "pending" &&
+      d.expires_at !== undefined && d.expires_at > d.created && d.expires_at > Date.now()
+      ? {sessionId:d.id,expiresAt:d.expires_at} : undefined;
+    return { ...result(o), ...(hostedUrl ? { hostedUrl } : {}), ...(checkoutInitiation ? { checkoutInitiation } : {}) };
   }
   function subscriptionEvidence(r: ProviderRequest, d: z.infer<typeof schemas.subscription>, t: StripeTerms, source: Observation["source"]): ProviderResult {
     const item = d.items.data[0];

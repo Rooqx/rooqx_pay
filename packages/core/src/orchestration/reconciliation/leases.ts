@@ -1,3 +1,4 @@
+import type {CheckoutRecoveryOwner} from "./ownership";
 import { createHash } from "node:crypto";
 import { sql } from "kysely";
 import { RooqxError } from "../../foundation/errors";
@@ -7,7 +8,7 @@ import { runTransaction, type DatabaseTransaction } from "../../infra/database/t
 import { assertUuidV7, generateUuidV7 } from "../../infra/database/uuid";
 
 /** Scope must be resolved by trusted server code, not by a browser or provider. */
-export interface RepairScope { readonly projectId: string; readonly environment: "test" | "live" }
+export interface RepairScope { readonly projectId: string; readonly environment: "test" | "live";readonly checkoutOwner?:CheckoutRecoveryOwner }
 export type RepairDb = DatabaseClient<DatabaseSchema>;
 export type RepairTx = DatabaseTransaction<DatabaseSchema>;
 

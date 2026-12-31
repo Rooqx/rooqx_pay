@@ -4,7 +4,7 @@ import { dirname,isAbsolute,resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { record,checkNames,type Action } from "./operations-protocol";
 
-export const permissions=["doctor",...checkNames.map(n=>"doctor:"+n),"plan:compare","plan:prepare","plan:dispatch","plan:finalize","plan:recover","vault:rotate","webhook:test"];
+export const permissions=["doctor",...checkNames.map(n=>"doctor:"+n),"plan:compare","plan:prepare","plan:dispatch","plan:finalize","plan:recover","vault:rotate","webhook:test","checkout:ready","checkout:present","checkout:start","checkout:reconcile","checkout:webhook"];
 export interface OperatorGrant {
   readonly peer:string;readonly installationId:string;readonly actor:string;readonly projectId:string;readonly environment:"test";
   readonly accountId:string;readonly provider:"stripe"|"paystack"|"flutterwave";readonly merchantRef:string;
@@ -24,7 +24,7 @@ function privateFile(path:string):void{
 export interface AuthorityStorePaths {readonly control:string;readonly journal:string;readonly witness:string;readonly installationId:string}
 type State={authority_version:number;policy_version:number;restore_epoch:number;binding:string;installation_id:string};
 type Witness={seq:number;digest:string;authority_version:number;policy_version:number;restore_epoch:number;installation_id:string;control_digest:string};
-export const actionPermission=(a:Action)=>({"doctor":"doctor","plan.compare":"plan:compare","plan.apply":"plan:prepare","plan.recover":"plan:recover","vault.rotate":"vault:rotate","webhook.test":"webhook:test"})[a];
+export const actionPermission=(a:Action)=>({"doctor":"doctor","plan.compare":"plan:compare","plan.apply":"plan:prepare","plan.recover":"plan:recover","vault.rotate":"vault:rotate","webhook.test":"webhook:test","checkout.ready":"checkout:ready","checkout.present":"checkout:present","checkout.start":"checkout:start","checkout.reconcile":"checkout:reconcile","checkout.webhook":"checkout:webhook"})[a];
 
 /**
  * Separate owner-provisioned control, journal and monotonic witness stores.
@@ -141,6 +141,12 @@ export class OperationsAuthorityStore {
       this.journal.exec("BEGIN IMMEDIATE");journalBegun=true;
       const {state,witness:w,controlDigest}=this.#consistent();
       if(!this.same(grant,permission))return false;
+      // Legacy identities are opaque account-scoped hashes. A restored
+      // database cannot prove the inventory includes the original account.
+      // Preserve old reads but never admit a new business reservation while
+      // unclassified legacy evidence remains in this installation.
+      if(kind==="checkout.order-send.v2"&&this.journal.prepare("SELECT 1 FROM events WHERE kind='checkout.order-send' LIMIT 1").get())return false;
+      if(kind==="checkout.order-send"&&this.journal.prepare("SELECT 1 FROM events WHERE kind='checkout.order-send.v2' LIMIT 1").get())return false;
       const seq=w.seq+1;if(!Number.isSafeInteger(seq))return false;
       const digest=hash(JSON.stringify([w.digest,seq,kind,identity,value,state.authority_version,state.policy_version,state.restore_epoch]));
       const inserted=this.journal.prepare("INSERT INTO events(seq,kind,identity,value,digest,authority_version,policy_version,restore_epoch) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,identity) DO NOTHING").run(seq,kind,identity,value,digest,state.authority_version,state.policy_version,state.restore_epoch);
@@ -155,6 +161,24 @@ export class OperationsAuthorityStore {
   value(grant:OperatorGrant,permission:string,kind:string,identity:string):string|null{
     if(!this.same(grant,permission))return null;
     try{const row=this.journal.prepare("SELECT value FROM events WHERE kind=? AND identity=?").get(kind,identity);return typeof row?.value==="string"?row.value:null;}catch{return null;}
+  }
+  reserveCheckoutOrder(grant:OperatorGrant,reference:string,attempt:string,wire:string):boolean{
+    if(!key(reference)||!uuid(attempt)||! /^[a-f0-9]{64}$/.test(wire))return false;
+    const identity=hash(JSON.stringify([grant.projectId,grant.environment,reference]));
+    return this.append(grant,"checkout:start","checkout.order-send.v2",identity,JSON.stringify([grant.accountId,attempt,wire]));
+  }
+  hasCheckoutOrder(grant:OperatorGrant,permission:string,reference:string,attempt:string,wire:string):boolean{
+    if(!key(reference)||!uuid(attempt)||! /^[a-f0-9]{64}$/.test(wire)||!this.same(grant,permission))return false;
+    const identity=hash(JSON.stringify([grant.projectId,grant.environment,reference]));
+    try{
+      // Missing and failed reads are not interchangeable. Never allow legacy
+      // fallback to override a conflicting v2 reservation.
+      const row=this.journal.prepare("SELECT value FROM events WHERE kind='checkout.order-send.v2' AND identity=?").get(identity);
+      if(row)return row.value===JSON.stringify([grant.accountId,attempt,wire])&&this.same(grant,permission);
+      const old=hash(JSON.stringify([grant.projectId,grant.accountId,reference]));
+      const legacy=this.journal.prepare("SELECT value FROM events WHERE kind='checkout.order-send' AND identity=?").get(old);
+      return legacy?.value===JSON.stringify([attempt,wire])&&this.same(grant,permission);
+    }catch{return false;}
   }
   /** Latest append-only cursor for one independently approved inventory.
    * Null denotes no cursor; a failed read throws rather than restarting work. */
@@ -175,6 +199,19 @@ export class OperationsAuthorityStore {
     if(!v||Object.keys(v).length!==2||typeof v.id!=="string"||typeof v.approval!=="string"||
       !/^[a-f0-9]{64}$/.test(v.id)||!/^[a-f0-9]{64}$/.test(v.approval))throw Error("lineage invalid");
     return {id:v.id,approval:v.approval};
+  }
+  /** Checkout webhook pressure is bounded across owner restarts. This is
+   * ingress admission only; signature and independent lookup remain separate. */
+  admitCheckoutWebhook(grant:OperatorGrant):boolean{
+    if(!this.same(grant,"checkout:webhook"))return false;
+    const minute=Math.floor(Date.now()/60_000);
+    const prefix=hash(JSON.stringify([grant.projectId,grant.accountId,minute]))+":";
+    try{
+      const used=this.journal.prepare("SELECT count(*) AS n FROM events WHERE kind='checkout.webhook-slot' AND substr(identity,1,65)=?").get(prefix);
+      const n=used?.n;
+      if(typeof n!=="number"||!Number.isSafeInteger(n)||n<0||n>=32)return false;
+      return this.append(grant,"checkout:webhook","checkout.webhook-slot",prefix+n,"reserved");
+    }catch{return false;}
   }
   admit(grant:OperatorGrant,action:Action,id:string):boolean{
     return this.append(grant,actionPermission(action),"request",id,hash(JSON.stringify([grant.peer,action,grant.authorityVersion,grant.restoreEpoch])));

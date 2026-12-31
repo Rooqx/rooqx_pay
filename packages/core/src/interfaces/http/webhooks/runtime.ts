@@ -1,3 +1,4 @@
+import {checkoutOwner,hookPartition,inboxPartition} from "../../../orchestration/reconciliation/ownership";
 import type { ResolveConversionReader } from "../../../orchestration/reconciliation/conversion";
 import { createSubscriptionProcessor, type QualifiedSubscriptionReader } from "../../../orchestration/reconciliation/subscriptions";
 import { installedPrivacy, type InstalledPrivacyDependencies } from "../../../orchestration/privacy/installed";
@@ -27,6 +28,7 @@ async function backlog(tx:InboxTx, scope:RepairScope, table:"webhook_events"|"ho
   const row=(await sql<{remaining:string;oldest:Date|null}>`SELECT count(*)::text as remaining,min(CASE WHEN state='claimed' THEN coalesce(lease_until,created_at)
       ELSE coalesce(next_reconcile_at,created_at) END) as oldest
     FROM ${sql.table(table)} WHERE project_id=${scope.projectId} AND environment=${scope.environment} AND
+    ${table==="webhook_events"?inboxPartition(table,scope.checkoutOwner):hookPartition(table,scope,scope.checkoutOwner)} AND
     ((state IN ('pending','failed') AND (next_reconcile_at IS NULL OR next_reconcile_at<=clock_timestamp())) OR
       (state='claimed' AND (lease_until IS NULL OR lease_until<=clock_timestamp())))`.execute(tx.db)).rows[0]!;
   return {remaining:Number(row.remaining),oldestAt:row.oldest?.getTime()??null};
@@ -46,15 +48,16 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   /** Read-only refund/lifecycle path must acquire observation-only domain authority. */
   readNonPayment?:ReadInbox;
 }) {
-  const scope={projectId:input.projectId,environment:input.environment};
-  const privacy=options.privacy?installedPrivacy(db,scope,options.privacy):undefined;
+  const partition=checkoutOwner(input.checkoutOwner);
+  const scope={projectId:input.projectId,environment:input.environment,...(partition?{checkoutOwner:partition}:{})};
+  const privacy=options.privacy?installedPrivacy(db,{projectId:scope.projectId,environment:scope.environment},options.privacy):undefined;
   const cleanup=privacy?.cleanup??options.cleanup;
   if(!cleanup) throw new RooqxError("VALIDATION_ERROR");
   const ready=()=>privacy?privacy.ready():Promise.resolve(true);
   const history=options.qualifiedCaseHistory?createQualifiedCaseHistory(db,options.policy,options.qualifiedCaseHistory):options.caseHistory;
   const subscriptionProcessor=createSubscriptionProcessor(db,scope,options.policy,options.subscriptionReader);
   const shutdown=new AbortController();
-  const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment,options.resolveConversion);
+  const payment=createPaymentCoordinator(db,options.policy,options.resolvePayment,options.resolveConversion,partition);
   const refund=options.resolveRefund?createRefundCoordinator(db,options.resolveRefund):undefined;
   const destinations=privacy?new Map([...options.destinations].map(([key,handler])=>[key,async (...args:Parameters<HookHandler>)=>{
     if(!await ready()) throw new RooqxError("OUTCOME_UNKNOWN");
@@ -64,6 +67,10 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
   const signalAfterCommit=async(deadline:number,signal:AbortSignal)=>{
     try {await hooks.signalDue(deadline,signal);} catch { /* Polling recovers an unavailable accelerator. */ }
   };
+  // The narrow account owner cannot claim project-wide subscription/privacy
+  // cleanup or case-history coverage. Those classes remain the general owner's
+  // work, not an unavailable fake processor inside a broader scope.
+  const outsidePartition:RepairProcessor={work:async()=>({processed:0,healed:0,skipped:0,error:null}),backlog:async()=>({remaining:0,oldestAt:null})};
   const runtime = {
     /** Raw route acknowledges only durable scoped intake, never a financial effect. */
     webhook(endpoint:Omit<WebhookEndpoint,"persist">) {
@@ -162,8 +169,8 @@ export function slice2Runtime(db:InboxDatabase, input:RepairScope, options:{
         },
         backlog:()=>committed(db,tx=>backlog(tx,scope,"hook_deliveries"))
       },
-      subscriptions:options.subscriptions??subscriptionProcessor,cleanup
-    },{...budget,coverage:c=>coverAccount(db,c,options.policy.assignee,history),
+      subscriptions:partition?outsidePartition:options.subscriptions??subscriptionProcessor,cleanup:partition?outsidePartition:cleanup
+    },{...budget,...(!partition?{coverage:(c:Parameters<typeof coverAccount>[1])=>coverAccount(db,c,options.policy.assignee,history)}:{}),
       ...(options.backlogStore?{backlogStore:options.backlogStore}:{}),signal:AbortSignal.any([shutdown.signal,...(budget.signal?[budget.signal]:[])])});
     },
     start:hooks.start,async close(){shutdown.abort();await hooks.close();}

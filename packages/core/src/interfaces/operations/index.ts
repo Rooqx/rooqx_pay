@@ -20,13 +20,17 @@ export type { InstalledPlanBinding, InstalledPlanBindingResult } from "./plan-bi
 export { rotateInstalledVault } from "./vault-rotation";
 export type { InstalledVaultRotation, ApprovedVaultBatch, VaultRotationJournal, VaultRotationResult, VaultRotationGrant } from "./vault-rotation";
 // Server-owned authenticated installed operations and local mTLS client.
-export { startInstalledOperationsHost } from "./installed-host";
+export { startInstalledOperationsHost } from "./installed-checkout-public.js";
 export type { InstalledHostSources } from "./installed-host";
 export { callInstalledOperations } from "./local-transport";
 export type { OperationsEndpoint,OperationsClientEndpoint } from "./local-transport";
-export type { Intent,Payload,CheckName,CheckState } from "../../infra/database/operations-protocol";
+export type { LegacyIntent as Intent,LegacyPayload as Payload,CheckName,CheckState } from "../../infra/database/operations-protocol";
 export type { AuthorityStorePaths,OperatorGrant } from "../../infra/database/operations-authority";
 export type { QualifiedPlanApply } from "./installed-plan-apply";
 export type { QualifiedPlanReader } from "./installed-plan-resolver";
 export { createInstalledCredentialWorker } from "./installed-vault-worker";
 export type { InstalledWorkerSource } from "./installed-vault-worker";
+
+export type { InstalledCheckoutProvision } from "./installed-checkout-public.js";
+export type { InstalledCheckoutSource } from "./installed-checkout-contract";
+export type { CheckoutSocketAccess } from "./local-transport";

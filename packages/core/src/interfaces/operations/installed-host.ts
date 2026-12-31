@@ -40,7 +40,7 @@ export interface InstalledHostSources {
 }
 const denied=():Payload=>({status:"denied"});
 const unavailable=():Payload=>({status:"unavailable"});
-async function bound(s:InstalledHostSources,store:OperationsAuthorityStore,g:OperatorGrant,permission:string,signal:AbortSignal):Promise<boolean>{
+export async function bound(s:InstalledHostSources,store:OperationsAuthorityStore,g:OperatorGrant,permission:string,signal:AbortSignal):Promise<boolean>{
   if(signal.aborted||!store.same(g,permission))return false;
   try{
     const w=record(await s.attest(g)),target=s.catalog.target;
@@ -167,6 +167,7 @@ export function createInstalledOperationsHandler(store:OperationsAuthorityStore,
   return createAuthenticatedHandler(store,async(g:OperatorGrant,request:WireRequest,signal:AbortSignal):Promise<Payload>=>{
     const intent=request.intent;
     if(intent.action==="doctor")return diagnostic(s,store,g,signal);
+    if(intent.action==="checkout.ready"||intent.action==="checkout.present"||intent.action==="checkout.start"||intent.action==="checkout.reconcile"||intent.action==="checkout.webhook")return denied();
     const permission=({"plan.compare":"plan:compare","plan.apply":"plan:prepare","plan.recover":"plan:recover","vault.rotate":"vault:rotate","webhook.test":"webhook:test"})[intent.action];
     if(!await bound(s,store,g,permission,signal))return unavailable();
     // Mutations require positively verified installed migration history and

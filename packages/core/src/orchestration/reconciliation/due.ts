@@ -1,3 +1,4 @@
+import {bulkAttemptPartition,bulkCasePartition,repairJobKey} from "./ownership";
 import { sql } from "kysely";
 import { generateUuidV7 } from "../../infra/database/uuid";
 import { RooqxError } from "../../foundation/errors";
@@ -38,26 +39,26 @@ function discovery(scope:RepairScope,workClass:"money"|"subscriptions") {
       AND status IN ('pending','processing','uncertain','quarantined')
       GROUP BY attempt_id) p ON p.attempt_id=a.id
     WHERE a.project_id=${scope.projectId} AND a.environment=${scope.environment}
-      AND (a.state IN ('sending','usable','uncertain','review','superseded') OR p.due_at IS NOT NULL)
+      AND (a.state IN ('sending','usable','uncertain','review','superseded') OR p.due_at IS NOT NULL) AND ${bulkAttemptPartition("a",scope,scope.checkoutOwner)}
     UNION ALL
     SELECT 'refund',id,account_id,provider_ref,coalesce(next_reconcile_at,created_at),
       CASE WHEN NOT EXISTS (SELECT 1 FROM audit_logs l WHERE l.project_id=r.project_id AND l.environment=r.environment
         AND l.resource_ref=r.id::text AND l.action='refund.read.review')
       THEN coalesce(sent_at,created_at)+interval '72 hours' ELSE 'infinity'::timestamptz END, next_reconcile_at IS NULL
     FROM refunds r WHERE project_id=${scope.projectId} AND environment=${scope.environment}
-      AND status IN ('pending','sending','processing','uncertain','needs_attention')
+      AND status IN ('pending','sending','processing','uncertain','needs_attention') AND ${!scope.checkoutOwner}
     UNION ALL
     SELECT 'case',id,account_id,case_ref,coalesce(next_reconcile_at,created_at),
       CASE WHEN NOT EXISTS (SELECT 1 FROM audit_logs l WHERE l.project_id=c.project_id AND l.environment=c.environment
         AND l.resource_ref=c.id::text AND l.action='case.review.overdue') THEN deadline ELSE 'infinity'::timestamptz END, next_reconcile_at IS NULL
     FROM adjustment_cases c WHERE project_id=${scope.projectId} AND environment=${scope.environment}
-      AND state IN ('open','review') AND resolution IS NULL
+      AND state IN ('open','review') AND resolution IS NULL AND ${bulkCasePartition("c",scope,scope.checkoutOwner)}
   `:sql`
     SELECT 'subscription' AS kind,id,account_id,remote_id AS original_id,
       least(coalesce(next_reconcile_at,created_at),coalesce(trial_end,'infinity'::timestamptz),
         coalesce(cancel_at,'infinity'::timestamptz),coalesce(paid_through,'infinity'::timestamptz)) AS provider_at, 'infinity'::timestamptz AS review_at, next_reconcile_at IS NULL AS missing_date
     FROM subscriptions WHERE project_id=${scope.projectId} AND environment=${scope.environment}
-      AND state IN ('incomplete','trialing','active','past_due','paused')
+      AND state IN ('incomplete','trialing','active','past_due','paused') AND ${!scope.checkoutOwner}
   `;
 }
 
@@ -131,7 +132,7 @@ export function readyDueCandidateStatement(scope:RepairScope,workClass:"money"|"
     WITH urgent AS MATERIALIZED (SELECT * FROM (${urgent}) AS u WHERE ${!after || after.rank===0}),
     rotation AS (
       INSERT INTO job_leases (id,project_id,environment,job_key,generation)
-      SELECT ${generateUuidV7()},${scope.projectId},${scope.environment},${"repair:due:"+workClass},1
+      SELECT ${generateUuidV7()},${scope.projectId},${scope.environment},${scope.checkoutOwner?repairJobKey(scope.checkoutOwner)+":"+workClass:"repair:due:"+workClass},1
       WHERE ${after?.preferred==null} AND (SELECT count(*) FROM urgent)<${limit}
       ON CONFLICT (project_id,environment,job_key) DO UPDATE SET generation=job_leases.generation+1
       RETURNING CASE WHEN generation%2=0 THEN 'missing' ELSE 'dated' END AS preferred

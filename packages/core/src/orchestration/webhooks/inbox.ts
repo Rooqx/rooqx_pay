@@ -1,3 +1,4 @@
+import {inboxPartition,repairJobKey,type CheckoutRecoveryOwner} from "../reconciliation/ownership";
 import { missingDateTurn } from "../../infra/database/queue-turn";
 import { sql, type Selectable } from "kysely";
 import { RooqxError } from "../../foundation/errors";
@@ -12,7 +13,7 @@ import { envelopeSchema, type InboxEnvelope } from "./evidence";
 export type InboxDatabase = DatabaseClient<DatabaseSchema>;
 export type InboxTx = DatabaseTransaction<DatabaseSchema>;
 export type InboxRow = Selectable<WebhookEventsTable>;
-export type InboxScope = Pick<MerchantBinding, "projectId" | "environment"> & { accountId?: string };
+export type InboxScope = Pick<MerchantBinding, "projectId" | "environment"> & { accountId?: string; checkoutOwner?:CheckoutRecoveryOwner };
 
 /** Return only a positively committed value; ambiguous commit must be retried by delivery identity. */
 export async function committed<T>(db: InboxDatabase, work: (tx: InboxTx) => Promise<T>): Promise<T> {
@@ -66,15 +67,16 @@ export async function persistDelivery(db: InboxDatabase, binding: MerchantBindin
 }
 
 /** Previous scheduling metadata allows a fenced release when no read started. */
-export type InboxClaim = InboxRow & { previous: Pick<InboxRow, "state" | "attempts" | "last_admitted_at" | "next_reconcile_at" | "lease_until"> };
+export type InboxClaim = InboxRow & { checkoutOwner?:CheckoutRecoveryOwner; previous: Pick<InboxRow, "state" | "attempts" | "last_admitted_at" | "next_reconcile_at" | "lease_until"> };
 
 /** Admit one due row under a short, DB-clock lease; no network work runs under the lock. */
 export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<InboxClaim | undefined> {
   return committed(db, async tx => {
-    const missing = await missingDateTurn(tx, scope, "repair:due:inbox:" + (scope.accountId ?? "all"));
+    const missing = await missingDateTurn(tx, scope, "repair:due:inbox:" + (scope.checkoutOwner?repairJobKey(scope.checkoutOwner):scope.accountId ?? "all"));
     const candidate = await tx.db.selectFrom("webhook_events").selectAll()
       .where("project_id", "=", scope.projectId).where("environment", "=", scope.environment)
       .$if(scope.accountId !== undefined, q => q.where("account_id", "=", scope.accountId!))
+      .where(inboxPartition("webhook_events",scope.checkoutOwner))
       .where(eb => eb.or([
         eb.and([eb("state", "in", ["pending", "failed"]), eb.or([eb("next_reconcile_at", "is", null), eb("next_reconcile_at", "<=", sql<Date>`clock_timestamp()`)])]),
         eb.and([eb("state", "=", "claimed"), eb.or([eb("lease_until", "is", null), eb("lease_until", "<=", sql<Date>`clock_timestamp()`)])])
@@ -90,7 +92,7 @@ export async function claimInbox(db: InboxDatabase, scope: InboxScope): Promise<
       attempts: candidate.attempts + 1, last_admitted_at: now })
       .where("project_id", "=", scope.projectId).where("environment", "=", scope.environment).where("id", "=", candidate.id)
       .returningAll().executeTakeFirstOrThrow();
-    return { ...claimed, previous: { state: candidate.state, attempts: candidate.attempts,
+    return { ...claimed, ...(scope.checkoutOwner?{checkoutOwner:scope.checkoutOwner}:{}), previous: { state: candidate.state, attempts: candidate.attempts,
       last_admitted_at: candidate.last_admitted_at, next_reconcile_at: candidate.next_reconcile_at, lease_until: candidate.lease_until } };
   });
 }
@@ -111,23 +113,23 @@ export async function releaseUnsentInbox(db: InboxDatabase, claim: InboxClaim, r
       .where("account_id", "=", claim.account_id).where("id", "=", claim.id).where("state", "=", "claimed")
       .where("generation", "=", claim.generation).where("lease_owner", "=", claim.lease_owner)
       .where("lease_until", ">", sql<Date>`clock_timestamp()`)
-      .returning("id").executeTakeFirst();
+      .where(inboxPartition("webhook_events",claim.checkoutOwner)).returning("id").executeTakeFirst();
     return updated !== undefined;
   });
 }
 
 export type Completion = "processed" | "ignored" | "retry" | "review";
 /** Finalize only a live generation; apply local domain changes in the same transaction as completion. */
-export async function completeInbox(db: InboxDatabase, claim: InboxRow, apply: (tx: InboxTx) => Promise<Completion>, canCommit: () => boolean = () => true): Promise<Completion | "stale"> {
+export async function completeInbox(db: InboxDatabase, claim: InboxRow & {checkoutOwner?:CheckoutRecoveryOwner}, apply: (tx: InboxTx) => Promise<Completion>, canCommit: () => boolean = () => true): Promise<Completion | "stale"> {
   return committed(db, tx => completeInboxTx(tx, claim, apply, canCommit));
 }
 
 /** Complete the inbox under an additional caller-owned resource/job fence in the same transaction. */
-export async function completeInboxTx(tx: InboxTx, claim: InboxRow, apply: (tx: InboxTx) => Promise<Completion>,
+export async function completeInboxTx(tx: InboxTx, claim: InboxRow & {checkoutOwner?:CheckoutRecoveryOwner}, apply: (tx: InboxTx) => Promise<Completion>,
   canCommit: () => boolean): Promise<Completion | "stale"> {
   const current = await tx.db.selectFrom("webhook_events").selectAll()
     .where("project_id", "=", claim.project_id).where("environment", "=", claim.environment)
-    .where("account_id", "=", claim.account_id).where("id", "=", claim.id).forUpdate().executeTakeFirst();
+    .where("account_id", "=", claim.account_id).where("id", "=", claim.id).where(inboxPartition("webhook_events",claim.checkoutOwner)).forUpdate().executeTakeFirst();
   const now = await tx.readClockTimestamp();
   if (!current || current.state !== "claimed" || current.generation !== claim.generation ||
       !current.lease_owner || current.lease_owner !== claim.lease_owner || !current.lease_until || current.lease_until <= now) return "stale";

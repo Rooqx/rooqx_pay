@@ -1,3 +1,4 @@
+import {repairJobKey} from "./ownership";
 import { coverageHealth } from "./coverage";
 import { installedBacklogStore, type BacklogStore, type BacklogSample } from "./health";
 import { committed } from "../webhooks/inbox";
@@ -31,7 +32,7 @@ export async function recoveryHealth(db:RepairDb,scope:RepairScope,expectedInter
   return committed(db,async tx=>{
     const row=await tx.db.selectFrom("job_leases").select(["started_at","last_success_at","last_error_code"])
       .where("project_id","=",scope.projectId).where("environment","=",scope.environment)
-      .where("job_key","=","repair:sweep").executeTakeFirst();
+      .where("job_key","=",repairJobKey(scope.checkoutOwner)).executeTakeFirst();
     const now=await tx.readClockTimestamp();
     const lastSuccessAt=row?.last_success_at??null;
     const coverage=await coverageHealth(tx,scope);

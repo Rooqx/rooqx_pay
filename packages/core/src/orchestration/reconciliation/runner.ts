@@ -1,3 +1,4 @@
+import {repairJobKey} from "./ownership";
 import { installedBacklogStore, type BacklogStore } from "./health";
 import { RooqxError } from "../../foundation/errors";
 import { acquireLease, releaseLease, heartbeat, withFence, type RepairDb, type RepairScope, type RepairTx, type RepairError, type RepairLease } from "./leases";
@@ -39,7 +40,6 @@ export interface RepairReport extends ReportCounts {
   coverageCounts?:ReportCounts;
 }
 
-const jobKey="repair:sweep";
 const blank=():ReportCounts=>({processed:0,healed:0,skipped:0,deferred:0,error:null});
 function validCounts(result:WorkCounts,limit:number):boolean {
   return [result.processed,result.healed,result.skipped,result.deferred??0].every(n=>Number.isSafeInteger(n)&&n>=0) &&
@@ -57,7 +57,7 @@ export async function runRepair(db:RepairDb,input:RepairScope,processors:RepairP
   const byClass=Object.fromEntries(repairClasses.map(k=>[k,blank()])) as RepairReport["byClass"];
   const report:RepairReport={...blank(),acquired:false,remaining:null,backlogAgeMs:null,durationMs:0,byClass};
   if (started>=lastStart || options.signal?.aborted) return {...report,error:"deadline"};
-  const acquired=await acquireLease(db,scope,jobKey,90000,0,true);
+  const acquired=await acquireLease(db,scope,repairJobKey(scope.checkoutOwner),90000,0,true);
   if (!acquired) return report;
   const lease=acquired;
   report.acquired=true;

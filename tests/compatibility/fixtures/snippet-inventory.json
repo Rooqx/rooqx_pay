@@ -1,0 +1,68 @@
+[
+  {
+    "id": "README.md#1",
+    "language": "sh",
+    "kind": "workspace-setup",
+    "sha256": "8b0481b3542d58597a3fad3dcc76027f080e3f0104e840a680bd00c5eda4820b"
+  },
+  {
+    "id": "README.md#2",
+    "language": "sh",
+    "kind": "workspace-setup",
+    "sha256": "45e668843b0c2680a9de675de36e2157ea9c6f2dab67a37f3cbcd524bef71d13"
+  },
+  {
+    "id": "packages/cli/README.md#1",
+    "language": "text",
+    "kind": "operator-private-placeholders",
+    "sha256": "b9dde4085829eb45db771e33c68a81872c58dfe4c8dd8a7d711ad2cdf7a3af03"
+  },
+  {
+    "id": "packages/dashboard/README.md#1",
+    "language": "tsx",
+    "kind": "compile",
+    "sha256": "756cc714ad6dd951ab5673b0cd7c7ee04a64127a2395d6772efb5ab186ccf79d"
+  },
+  {
+    "id": "packages/dashboard/README.md#2",
+    "language": "sh",
+    "kind": "workspace-setup",
+    "sha256": "8e4c2ea0c0dce3fe1c9676b7e9767905e625df1ffacd316f96c8720894b07ddb"
+  },
+  {
+    "id": "packages/cli/skill/references/installation.md#1",
+    "language": "sh",
+    "kind": "local-command",
+    "sha256": "41c727181d5ce123aab089bbbddcf86abeb10d8c1bd779a045ccacac2d397864"
+  },
+  {
+    "id": "packages/cli/skill/references/installation.md#2",
+    "language": "ts",
+    "kind": "compile",
+    "sha256": "46555bde8d99fd7cbda73964132f486c21f1004d905699c97686b3ebc3389698"
+  },
+  {
+    "id": "packages/cli/skill/references/receipts.md#1",
+    "language": "ts",
+    "kind": "compile",
+    "sha256": "aae2f6680fb38d7869db2cb1765e63f82cb52baec594cd0fba2d8335bac79c0d"
+  },
+  {
+    "id": "packages/cli/skill/references/receipts.md#2",
+    "language": "text",
+    "kind": "host-sql-pseudocode",
+    "sha256": "a021d4e8c09950b44e5232b2396449e2c7c3b7a703076bb5bbfdcd9bab406c1e"
+  },
+  {
+    "id": "packages/cli/skill/references/recovery.md#1",
+    "language": "sh",
+    "kind": "local-command",
+    "sha256": "df971f5fbdb64b5f3a66e9cbcceb4371ad1182362a1b948eb169ee2f58f75d70"
+  },
+  {
+    "id": "packages/cli/skill/references/store.md#1",
+    "language": "ts",
+    "kind": "compile",
+    "sha256": "348d6c4b66f078931134eabf56b578b39874695f1ee3f4d3ba15d5fd87c72e9a"
+  }
+]

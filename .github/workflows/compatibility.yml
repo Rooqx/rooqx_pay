@@ -1,0 +1,73 @@
+name: Consumer compatibility rehearsal
+on:
+  pull_request:
+    paths:
+      - 'tests/compatibility/**'
+      - '.github/workflows/compatibility.yml'
+      - 'packages/**'
+      - 'apps/**'
+      - 'pnpm-lock.yaml'
+      - 'docs/verification/043-COMPATIBILITY.md'
+      - 'README.md'
+      - '.env.example'
+  push:
+    branches: [main]
+    paths:
+      - 'tests/compatibility/**'
+      - '.github/workflows/compatibility.yml'
+      - 'packages/**'
+      - 'apps/**'
+      - 'pnpm-lock.yaml'
+      - 'docs/verification/043-COMPATIBILITY.md'
+      - 'README.md'
+      - '.env.example'
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      RQXP043_OFFLINE: '0'
+      RQXP043_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      # Existing Slice 4 workflow execution log attested these three action commits.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.14.0'
+      - name: Pin minimum consumer binary
+        shell: bash
+        run: |
+          test "$(node --version)" = v22.14.0
+          printf 'RQXP043_NODE22=%s\n' "$(node -p process.execPath)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: '11.25.0'
+          run_install: false
+      - name: Set private verification paths
+        shell: bash
+        run: |
+          printf 'RQXP043_STORE=%s\n' "$RUNNER_TEMP/rqxp043-store" >> "$GITHUB_ENV"
+          printf 'RQXP043_EVIDENCE=%s\n' "$RUNNER_TEMP/rqxp043-evidence" >> "$GITHUB_ENV"
+      - name: Prepare isolated PostgreSQL image
+        run: docker pull postgres:16
+      - name: Execute compatibility and repository gates
+        run: bash tests/compatibility/run.sh
+      - name: Preserve sanitized verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rqxp043-compatibility
+          path: |
+            ${{ runner.temp }}/rqxp043-evidence/
+            !${{ runner.temp }}/rqxp043-evidence/**/*.raw
+          if-no-files-found: error
+          retention-days: 14

@@ -122,7 +122,7 @@ test.each(["ordinary","lost","negative"] as const)("installed Option A: real che
     };
     // Only the identified refund-success notification loses its ACK. Abort the
     // admitted owner sweep after the real recipient commits, not before.
-    let noticeFault:{refund:string;payment:string;delivery?:Hook;controller?:AbortController;resumed:boolean}|undefined;
+    let noticeFault:{refund:string;payment:string;delivery?:Hook;controller?:AbortController;early?:HookRow|undefined;completion?:Promise<unknown>;resumed:boolean}|undefined;
     const compose=()=>slice2Runtime(db,scope,{
       policy:{destination:"sdk",assignee:"synthetic_review"},paused:()=>false,
       privacy:{installationId,worker,operator,journal,verify:async()=>{throw Error("no independent rights approval");},deliver:async()=>{throw Error("no protected export requested");}},
@@ -154,6 +154,10 @@ test.each(["ordinary","lost","negative"] as const)("installed Option A: real che
         if(fault&&!fault.resumed&&e.kind==="onRefundSucceeded"&&e.refundId===fault.refund){
           expect(e.paymentId).toBe(fault.payment);expect(fault.delivery).toBeUndefined();
           expect(fault.controller).toBeDefined();
+          // The recipient has committed, but the callback has not returned:
+          // this observation deterministically precedes fenced completion.
+          fault.early=(await hookRows()).find(row=>row.delivery_key===d.deliveryKey);
+          expect(fault.early).toMatchObject({state:"claimed",last_error_code:null});
           fault.delivery=d;fault.controller!.abort();
           throw Error("synthetic refund notification committed; acknowledgement interrupted");
         }
@@ -176,7 +180,11 @@ test.each(["ordinary","lost","negative"] as const)("installed Option A: real che
     };
     const config:Omit<PayConfig,"authorize"|"hooks"|"environment"|"deployment"|"allowedDestinations"|"appOrigin">={...scope,database:url(roles.runtime),schema,providers:[account],routing:{byCurrency:{USD:"stripe"}},privacy:epoch,
       security:{checkoutSigningKey:randomBytes(32),tempDataEncryptionKey:randomBytes(32)},status:{rateKey:randomBytes(32),clientIp:()=>"127.0.0.1"},
-      cron:{enabled:true},vercelCron:{enabled:true},recovery:{...scope,...epoch,reconcile:s=>{reconcileCalls++;return ownerRuntime!.reconcile(s);}},
+      cron:{enabled:true},vercelCron:{enabled:true},recovery:{...scope,...epoch,reconcile:s=>{
+        reconcileCalls++;const running=ownerRuntime!.reconcile(s);
+        if(noticeFault&&!noticeFault.resumed)noticeFault.completion=running;
+        return running;
+      }},
       webhooks:[{provider:"stripe",adapter:adapter(()=>undefined),admit:async()=>authority.admit()}],
       checkoutStart:{kind:"synthetic-checkout-v1",...scope,...epoch,brand:"Rooqx Studio synthetic",
         qualification:{account,credentialVersion:1,credentialSource:"environment",credentialEvidence:{binding:{...scope,...account},purpose:"api",version:1,source:"environment",status:"verified"},method:"card",region:"US",apiVersion:version,currency:"USD",minMinor:"1",maxMinor:"1000000",validUntil:new Date(Date.now()+3600000).toISOString(),origins:["https://checkout.synthetic.test"],endpoints:[{method:"POST",path:"/v1/checkout/sessions"}]},
@@ -463,7 +471,28 @@ test.each(["ordinary","lost","negative"] as const)("installed Option A: real che
       const fault=noticeFault!;
       expect(fault.refund).toBe(recovered.refundId);expect(fault.payment).toBe(order.payment);
       await awaitEffect(async()=>!!fault.delivery,"identified refund success notification interruption");
-      const interrupted=(await hookRows()).find(r=>r.delivery_key===fault.delivery!.deliveryKey)!;
+      const early=fault.early!;expect(early).toBeDefined();expect(fault.completion).toBeDefined();
+      const identity=(row:HookRow)=>({delivery_key:row.delivery_key,event_key:row.event_key,destination:row.destination,
+        receipt_id:row.receipt_id,envelope:row.envelope,attempts:row.attempts,generation:row.generation});
+      const first=(await hookRows()).find(r=>r.delivery_key===fault.delivery!.deliveryKey)!;
+      expect(first).toBeDefined();expect(identity(first)).toEqual(identity(early));
+      expect(first.state==="claimed"&&first.last_error_code===null||first.state==="failed"&&first.last_error_code==="cancelled").toBe(true);
+      console.log(JSON.stringify({label:"early_interrupted_notice",...redacted(early),firstState:first.state}));
+      // The HTTP abort can settle before its admitted hook completion. Await
+      // that same sweep, then observe the exact durable completion without
+      // starting a retry. Both early and already-completed snapshots converge.
+      await fault.completion;
+      const until=Date.now()+5000;
+      let interrupted:HookRow|undefined;
+      do {
+        interrupted=(await hookRows()).find(r=>r.delivery_key===early.delivery_key);
+        expect(interrupted).toBeDefined();expect(identity(interrupted!)).toEqual(identity(early));
+        if(interrupted!.state==="failed"&&interrupted!.last_error_code==="cancelled")break;
+        expect(interrupted).toMatchObject({state:"claimed",last_error_code:null});
+      }while(Date.now()<until);
+      expect(interrupted).toMatchObject({state:"failed",last_error_code:"cancelled"});
+      if(!interrupted)throw Error("original hook completion not observed");
+      console.log(JSON.stringify({label:"quiescent_interrupted_notice",...redacted(interrupted)}));
       expect(interrupted).toBeDefined();
       expect(interrupted.event_key).toBe("refund:"+recovered.refundId+":onRefundSucceeded");
       expect(interrupted.envelope).toMatchObject({kind:"onRefundSucceeded",paymentId:order.payment,refundId:recovered.refundId});
