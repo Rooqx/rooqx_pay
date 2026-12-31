@@ -192,6 +192,8 @@ export interface ProviderResult {
   readonly observations: readonly Observation[];
   readonly billingFacts?: readonly BillingFact[];
   readonly hostedUrl?: string;
+  /** Expiry-bound initiation evidence, not a capture or permission to release a URL. Absent on legacy replies and reads. */
+  readonly checkoutInitiation?: Readonly<{sessionId:string; expiresAt:number}>;
   readonly cursor?: string;
   readonly reviewRequired?: true;
 }

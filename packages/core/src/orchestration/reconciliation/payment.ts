@@ -1,3 +1,4 @@
+import {attemptPartition,type CheckoutRecoveryOwner} from "./ownership";
 import { conversionTerms,readConversion,applyConversionRead,type ConversionReadTerms,type ResolveConversionReader } from "./conversion";
 import { sql } from "kysely";
 import { randomInt } from "node:crypto";
@@ -143,7 +144,7 @@ type Hint = Parameters<ReadInbox>[0]["envelope"]["hints"][number];
 /** Compose the read-only adapter boundary with the existing financial coordinator.
  * Only server-authorized targets may enter observe(); notification IDs are lookup hints, never terms.
  */
-export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementPolicy, resolve: ResolvePaymentReader,resolveConversion?:ResolveConversionReader) {
+export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementPolicy, resolve: ResolvePaymentReader,resolveConversion?:ResolveConversionReader,checkoutOwner?:CheckoutRecoveryOwner) {
   const policy = {...routing};
   async function read(terms: PaymentReadTerms|ConversionReadTerms, budget: {deadline:number;signal:AbortSignal}, hint?: Hint): Promise<Reconciliation> {
     if (budget.signal.aborted || Date.now() >= budget.deadline) return {kind:"retry"};
@@ -194,7 +195,7 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
     return committed(db,async tx=>{
       const rows=await tx.db.selectFrom("provider_transactions").selectAll()
         .where("project_id","=",input.scope.projectId).where("environment","=",input.scope.environment)
-        .where("account_id","=",input.accountId).where(eb=>eb.or([
+        .where("account_id","=",input.accountId).where(attemptPartition("provider_transactions",checkoutOwner)).where(eb=>eb.or([
           eb("reference","=",hint.reference),
           ...(hint.ids.session?[eb("remote_session_id","=",hint.ids.session)]:[]),
           ...(hint.ids.intent?[eb("remote_intent_id","=",hint.ids.intent)]:[]),
@@ -258,7 +259,11 @@ export function createPaymentCoordinator(db: InboxDatabase, routing: SettlementP
     /** Pull and cron use the same attempt lease, trusted read, and application transaction. */
     async observe(input: ObservationTarget, options:{deadline:number;reserveMs:number;signal?:AbortSignal;job?:RepairLease;reviewOnly?:boolean;statusOnly?:boolean}) {
       const target = {...input};
-      const terms = await committed(db,tx=>termsFor(tx,target));
+      const terms = await committed(db,async tx=>{
+        const owned=await tx.db.selectFrom("provider_transactions").select("id").where("project_id","=",target.projectId).where("environment","=",target.environment)
+          .where("id","=",target.attemptId).where(attemptPartition("provider_transactions",checkoutOwner)).executeTakeFirst();
+        return owned?termsFor(tx,target):undefined;
+      });
       if (!terms) throw new RooqxError("VALIDATION_ERROR");
       // The durable local deadline is independent of provider admission and never moves provider eligibility.
       const reviewWork=async(tx:InboxTx)=>{

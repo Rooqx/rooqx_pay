@@ -1,3 +1,4 @@
+import {hookPartition} from "../../orchestration/reconciliation/ownership";
 import { createHash,randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { sql } from "kysely";
@@ -202,7 +203,8 @@ export function createPay(input:PayConfig):Pay {
       return handle(request);
     });
   }
-  const start=c.startBinding?createCheckoutStart(config,scope,c.scopeEpoch,c.startBinding,tx,shutdown.signal):undefined;
+  if(c.installed)endpoints.set("stripe",c.installed.webhook);
+  const start=c.installed??(c.startBinding?createCheckoutStart(config,scope,c.scopeEpoch,c.startBinding,tx,shutdown.signal):undefined);
   const adminTx=<T>(work:(t:Tx)=>Promise<T>)=>tx(async t=>{
     const value=await work(t);await ready(t);return value;
   });
@@ -215,6 +217,10 @@ export function createPay(input:PayConfig):Pay {
         const v=parse(checkoutSchema,raw) as unknown as CheckoutInput;
         // The inherited ordinary start refuses every subscription mode. Never manufacture conversion authority.
         if(v.mode==="subscription"||v.presentation==="redirect"&&!start) return unsupported();
+        // The offline deployed owner lane is deliberately narrower than local
+        // checkout: one-time USD principal, prelinked customer, no guest/cart.
+        if(c.installed&&(v.mode!=="payment"||v.customer!==undefined||v.currency!=="USD"||v.order.lineItems!==undefined||
+          v.order.shippingMinor!==undefined||v.order.shippingTaxMinor!==undefined))return unsupported();
         if(!config.appOrigin) return invalid();
         const successUrl=assertAllowedDestination(config,v.successUrl),cancelUrl=assertAllowedDestination(config,v.cancelUrl);
         const i:CustomerSource=v.customer?{customer:v.customer}:{customerId:v.customerId};
@@ -237,14 +243,22 @@ export function createPay(input:PayConfig):Pay {
         validateTerms({mode:v.mode,amountMinor:amount,currency,terms,...(v.order.reservationExpiresAt?{reservationExpiresAt:v.order.reservationExpiresAt}:{})});
         const chosen=v.provider??c.routes.byCurrency?.[currency]??c.routes.fallback;
         const registration=chosen?c.map.get(chosen):undefined;
-        if(!registration) return unsupported();
+        if(!registration||c.installed&&registration.provider!=="stripe") return unsupported();
         const a=await auth("checkout.create",i,{...v,approvedAmountMinor:String(amount),approvedCurrency:currency,terms,successUrl,cancelUrl,approvedProvider:registration,commandKey:businessKey,presentation:v.presentation??"hosted_page"});
+        // Explicit deployed installation must authenticate its independent
+        // ready owner before a new preparation. This grants no send authority.
+        if(c.installed)await c.installed.ready();
         const prepared=await tx(async t=>{
           const selected=await account(t,currency,v.provider);
           // Bind all route and destination intent in the immutable order hash, without retaining URLs or contact data.
           terms.policyRef=createHash("sha256").update(JSON.stringify([selected.accountId,selected.provider,successUrl,cancelUrl,v.presentation??"hosted_page"])).digest("hex");
           const approved={mode:v.mode,amountMinor:amount,currency,terms,...(v.order.reservationExpiresAt?{reservationExpiresAt:v.order.reservationExpiresAt}:{})};
           const frozen=validateTerms(approved),o=await owner(t,i);
+          if(c.installed){
+            const linked=await t.db.selectFrom("customer_provider_links").select("remote_id").where("project_id","=",scope.projectId)
+              .where("environment","=",scope.environment).where("account_id","=",selected.accountId).where("customer_id","=",o.customerId).executeTakeFirst();
+            if(!linked||!/^cus_[A-Za-z0-9_]{1,120}$/.test(linked.remote_id))return unsupported();
+          }
           const sessionId=await command(t,o,a.actor,"sdk.checkout.create",businessKey,{order:v.order.reference,revision:v.order.revision,hash:frozen.hash},
             async id=>{
               const s=await t.db.selectFrom("checkout_sessions").select(["order_id"]).where(eb=>eb.and(scoped(o))).where("id","=",id).executeTakeFirst();
@@ -375,7 +389,7 @@ export function createPay(input:PayConfig):Pay {
       const handler=c.hook?.onPaymentSucceeded;
       if(!handler) return unsupported();
       const keys=await tx(t=>t.db.selectFrom("hook_deliveries").select("delivery_key")
-        .where("project_id","=",scope.projectId).where("environment","=",scope.environment).where("destination","=","sdk").where("receipt_id","is not",null)
+        .where("project_id","=",scope.projectId).where("environment","=",scope.environment).where("destination","=","sdk").where("receipt_id","is not",null).where(hookPartition("hook_deliveries",scope))
         .where(sql<string>`envelope->>'kind'`,"=","onPaymentSucceeded")
         .where(eb=>eb.or([eb.and([eb("state","in",["pending","failed"]),eb.or([eb("next_reconcile_at","is",null),eb("next_reconcile_at","<=",sql<Date>`clock_timestamp()`)])]),
           eb.and([eb("state","=","claimed"),eb.or([eb("lease_until","is",null),eb("lease_until","<=",sql<Date>`clock_timestamp()`)])])]))

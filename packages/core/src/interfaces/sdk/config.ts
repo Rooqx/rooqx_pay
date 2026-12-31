@@ -7,6 +7,7 @@ import type { PayConfig,ProviderId,ProviderAccount } from "../../types";
 import { parse,invalid,unsupported,opaque,provider,uuid } from "./validation";
 import { z } from "zod";
 import { adminConfig,adminInput } from "../admin/config";
+import { installedClient } from "../hosted-checkout/installed-client";
 import { checkoutBinding } from "../hosted-checkout/config";
 
 const accounts=z.array(z.strictObject({provider,accountId:uuid,merchantRef:opaque})).max(3);
@@ -44,11 +45,11 @@ export function sdkConfig(input:PayConfig) {
   if(!input||typeof input!=="object"||types.isProxy(input)||Object.getPrototypeOf(input)!==Object.prototype) return invalid();
   preflight(input);
   const allowed=new Set(["environment","deployment","database","schema","referencePrefix","appOrigin","allowedDestinations","projectId","authorize",
-    "resolveCustomer","providers","webhooks","routing","plans","planRevisions","packs","vault","security","cron","vercelCron","admin","checkout","status","hooks","privacy","recovery","checkoutStart"]);
+    "resolveCustomer","providers","webhooks","routing","plans","planRevisions","packs","vault","security","cron","vercelCron","admin","checkout","status","hooks","privacy","recovery","checkoutStart","installedCheckout"]);
   for(const k of Reflect.ownKeys(input)) {
     if(typeof k!=="string"||!allowed.has(k)||!("value" in Object.getOwnPropertyDescriptor(input,k)!)) return invalid();
   }
-  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,checkoutStart,admin,...root}=input;
+  const {projectId,authorize,resolveCustomer,providers,webhooks,routing:rawRouting,planRevisions,status,hooks,privacy,recovery,checkoutStart,installedCheckout,admin,...root}=input;
   parse(uuid,projectId);
   if(typeof authorize!=="function"||types.isProxy(authorize)||resolveCustomer!==undefined&&(typeof resolveCustomer!=="function"||types.isProxy(resolveCustomer))) return invalid();
   const scopeEpoch=parse(epoch,privacy);
@@ -65,6 +66,8 @@ export function sdkConfig(input:PayConfig) {
   if(Object.keys(process.env).some(k=>/^(STRIPE|PAYSTACK|FLUTTERWAVE)_(SECRET_KEY|WEBHOOK_SECRET)(?:_PREVIOUS)?$/.test(k)&&process.env[k])) return unsupported();
   const checkout=root.checkout===undefined?{}:parse(z.strictObject({pullVerifyOnStatus:z.boolean().optional()}),root.checkout);
   const config=parseConfig({...root,admin:adminInput(admin),checkout:{pullVerifyOnStatus:false,...checkout}} as RooqxConfigInput,process.env);
+  if(installedCheckout!==undefined&&checkoutStart!==undefined)return invalid();
+  const installed=installedCheckout===undefined?undefined:installedClient(installedCheckout,input,config);
   const startBinding=checkoutBinding(checkoutStart,input,config);
   let reconcile:NonNullable<PayConfig["recovery"]>["reconcile"]|undefined;
   if(recovery!==undefined) {
@@ -77,9 +80,11 @@ export function sdkConfig(input:PayConfig) {
     const installedReconcile=recovery.reconcile;
     reconcile=signal=>installedReconcile(signal);
   }
+  if(installed)reconcile=installed.reconcile;
   if((config.cron.enabled||config.vercelCron.enabled)&&!reconcile) return unsupported();
   if(config.checkout.pullVerifyOnStatus) return unsupported();
   const endpoints=new Map<ProviderId,{adapter:Pick<ProviderAdapter,"scope"|"parseAndVerifyWebhook">;admit:(request:Request)=>Promise<boolean>}>();
+  if(installed&&(webhooks!==undefined||hooks!==undefined))return invalid();
   if(webhooks!==undefined) {
     if(types.isProxy(webhooks)||!Array.isArray(webhooks)||webhooks.length>3) return invalid();
     for(const entry of webhooks) {
@@ -120,6 +125,6 @@ export function sdkConfig(input:PayConfig) {
   }
   const installedAdmin=adminConfig(admin,config,statusKey);
   return {config,installedAdmin,scope:{projectId,environment:config.environment},authorize,resolveCustomer,map,routes,scopeEpoch,statusKey,clientIp,
-    hook,endpoints,pinnedPlans,reconcile,startBinding,cronSecret:config.cron.enabled?readSecretString(config.cron.secret):undefined,
+    hook,endpoints,pinnedPlans,reconcile,startBinding,installed,cronSecret:config.cron.enabled?readSecretString(config.cron.secret):undefined,
     vercelSecret:config.vercelCron.enabled?readSecretString(config.vercelCron.secret):undefined};
 }

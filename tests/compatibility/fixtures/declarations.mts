@@ -1,0 +1,15 @@
+import * as sdk from "@rooqx-pay/core";
+import * as ops from "@rooqx-pay/core/operations";
+import type * as api from "@rooqx-pay/core/types";
+import * as stripe from "@rooqx-pay/core/stripe";
+import * as paystack from "@rooqx-pay/core/paystack";
+import * as flutterwave from "@rooqx-pay/core/flutterwave";
+import * as bullmq from "@rooqx-pay/core/queue/bullmq";
+import * as qstash from "@rooqx-pay/core/queue/qstash";
+import * as dashboard from "@rooqx-pay/dashboard";
+import * as standalone from "@rooqx-pay/dashboard/standalone";
+import "@rooqx-pay/dashboard/styles.css";
+import * as cli from "@rooqx-pay/cli";
+import * as alias from "rqxp";
+const create: (config:api.PayConfig)=>api.Pay=sdk.createPay;
+void [create,ops,stripe,paystack,flutterwave,bullmq,qstash,dashboard,standalone,cli,alias];

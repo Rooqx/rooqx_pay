@@ -196,6 +196,11 @@ export interface CheckoutStartBinding {
   reserveNonce(keyFingerprint:string,nonce:Uint8Array):Promise<boolean>;
   isTempKeyActive():boolean;
 }
+/** Requests the independently installed checkout owner via its provisioned
+ * local mTLS endpoint. This selector is not a grant or transport configuration. */
+export interface InstalledCheckoutSelector {
+  kind:"installed-stripe-checkout-v1";projectId:string;environment:"test";installationId:string;readinessNonce:string;
+}
 export interface Receipt {
   id:string; projectId:string; environment:Environment; customerId:string;
   orderReference:string; orderRevision:number; paymentId:string; amountMinor:number; currency:Currency;
@@ -366,6 +371,8 @@ export interface PayConfig {
   checkout?:{pullVerifyOnStatus?:boolean};
   /** Explicit test-only protected checkout installation. Omission disables start and presentation. */
   checkoutStart?:CheckoutStartBinding;
+  /** Distinct offline owner selector; never combine with local synthetic start. */
+  installedCheckout?:InstalledCheckoutSelector;
   /** Dedicated, independent, 32-byte status admission key and trusted socket/proxy address. */
   status?:{rateKey:Uint8Array;clientIp(request:Request):string};
   hooks?:{onPaymentSucceeded?(receipt:Receipt):Promise<void>|void};

@@ -1,14 +1,19 @@
 import { types } from "node:util";
 export const protocol="rqxp-installed/1";
-export const actions=["doctor","plan.compare","plan.apply","plan.recover","vault.rotate","webhook.test"] as const;
+export const actions=["doctor","plan.compare","plan.apply","plan.recover","vault.rotate","webhook.test","checkout.ready","checkout.present","checkout.start","checkout.reconcile","checkout.webhook"] as const;
 export type Action=typeof actions[number];
-export type Intent=
+export type LegacyIntent=
   | {action:"doctor"}
   | {action:"plan.compare";planKey:string;revisionId:string}
   | {action:"plan.apply";planKey:string;approvalRef:string}
   | {action:"plan.recover";commandId:string}
   | {action:"vault.rotate";approvalRef:string;limit:number}
   | {action:"webhook.test";provider:"stripe"|"paystack"|"flutterwave"};
+export type Intent=LegacyIntent
+  | ({projectId:string;installationId:string;readinessNonce:string}&(
+      {action:"checkout.present";token:string}|
+      {action:"checkout.start";token:string;presentation:"browser"|"redirect";proof?:string}|
+      {action:"checkout.reconcile"}|{action:"checkout.ready"}|{action:"checkout.webhook";body:string;signature:string}));
 export type Request=Readonly<{protocol:typeof protocol;version:string;id:string;intent:Intent}>;
 export const checkNames=["runtime","connectivity","runtime_identity","schema_owner","runtime_permissions","migration_history","account","mode","signing","plan_drift","admin_posture","scheduler_authentication","last_successful_run","keyring","guidance"] as const;
 export type CheckName=typeof checkNames[number];
@@ -18,11 +23,14 @@ export type WireCheck=Readonly<{check:CheckName;status:CheckState;detail?:typeof
 export const differenceNames=["amountMinor","currency","interval","intervalCount","active","productRevision","features"] as const;
 export type Difference=typeof differenceNames[number];
 export type Status="ok"|"denied"|"unavailable"|"failed"|"review_required"|"outcome_unknown"|"partial"|"pending";
-export type Payload=Readonly<{status:Status;checks?:readonly WireCheck[];differences?:readonly Difference[];commandId?:string;revisionId?:string;
+import type { CheckoutPresentation,CheckoutStartResult,RecoverySummary } from "../../types";
+export type LegacyPayload=Readonly<{status:Status;checks?:readonly WireCheck[];differences?:readonly Difference[];commandId?:string;revisionId?:string;
   rewrapped?:number;alreadyCurrent?:number;reviewRequired?:number;unknown?:number;unprocessed?:number;remaining?:number|null;complete?:boolean;
   approvedRows?:number;verifiedRows?:number;coverage?:"complete"|"partial";versionCounts?:readonly Readonly<{version:number;count:number}>[]}>;
+export type Payload=LegacyPayload&Readonly<{checkoutView?:CheckoutPresentation;checkoutStart?:CheckoutStartResult;checkoutRecovery?:RecoverySummary;checkoutWebhookStatus?:number}>;
 export type Response=Readonly<{protocol:typeof protocol;version:string;id:string;result:Payload}>;
 export const MAX_FRAME=32768;
+export const MAX_CHECKOUT_FRAME=1_420_000;
 const token=(v:unknown):v is string=>typeof v==="string"&&/^[A-Za-z0-9_.:-]{1,128}$/.test(v);
 const uuid=(v:unknown):v is string=>typeof v==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const nonce=(v:unknown):v is string=>typeof v==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
@@ -42,6 +50,23 @@ const keys=(r:Record<string,unknown>,k:readonly string[])=>Object.keys(r).length
 export function parseIntent(raw:unknown):Intent|null{
   const r=record(raw);if(!r||!one(r.action,actions))return null;
   switch(r.action){
+    case "checkout.ready":case "checkout.present":case "checkout.start":case "checkout.reconcile":case "checkout.webhook":{
+      if(!uuid(r.projectId)||!token(r.installationId)||!uuid(r.readinessNonce))return null;
+      const base={projectId:r.projectId,installationId:r.installationId,readinessNonce:r.readinessNonce};
+      if(r.action==="checkout.webhook"){
+        if(!keys(r,["action","projectId","installationId","readinessNonce","body","signature"])||
+          typeof r.body!=="string"||r.body.length>1_398_104||! /^[A-Za-z0-9+/]*={0,2}$/.test(r.body)||
+          typeof r.signature!=="string"||r.signature.length>4096||/[\r\n]/.test(r.signature))return null;
+        const bytes=Buffer.from(r.body,"base64");if(bytes.length>1_048_576||bytes.toString("base64")!==r.body)return null;
+        return {...base,action:r.action,body:r.body,signature:r.signature};
+      }
+      if(r.action==="checkout.reconcile"||r.action==="checkout.ready")return keys(r,["action","projectId","installationId","readinessNonce"])?{...base,action:r.action}:null;
+      if(typeof r.token!=="string"||! /^[A-Za-z0-9_-]{43}$/.test(r.token))return null;
+      if(r.action==="checkout.present")return keys(r,["action","projectId","installationId","readinessNonce","token"])?{...base,action:r.action,token:r.token}:null;
+      if(r.presentation==="redirect"&&keys(r,["action","projectId","installationId","readinessNonce","token","presentation"]))return {...base,action:r.action,token:r.token,presentation:r.presentation};
+      if(r.presentation==="browser"&&typeof r.proof==="string"&&/^[0-9]{1,16}\.[A-Za-z0-9_-]{43}$/.test(r.proof)&&keys(r,["action","projectId","installationId","readinessNonce","token","presentation","proof"]))return {...base,action:r.action,token:r.token,presentation:r.presentation,proof:r.proof};
+      return null;
+    }
     case "doctor":return keys(r,["action"])?{action:r.action}:null;
     case "plan.compare":return keys(r,["action","planKey","revisionId"])&&token(r.planKey)&&uuid(r.revisionId)?{action:r.action,planKey:r.planKey,revisionId:r.revisionId}:null;
     case "plan.apply":return keys(r,["action","planKey","approvalRef"])&&token(r.planKey)&&token(r.approvalRef)?{action:r.action,planKey:r.planKey,approvalRef:r.approvalRef}:null;
@@ -64,7 +89,37 @@ function dense(raw:unknown,max:number):unknown[]|null{
 /** Exact, bounded redacted result schema. Never send arbitrary service objects, error strings or secrets. */
 export function parsePayload(raw:unknown,action:Action):Payload|null{
   const r=record(raw);if(!r||!one(r.status,statuses))return null;
-  if(keys(r,["status"]))return (action==="webhook.test"&&r.status==="ok"||["denied","unavailable","failed","review_required","outcome_unknown","pending"].includes(r.status))?{status:r.status}:null;
+  if(keys(r,["status"]))return ((action==="webhook.test"||action==="checkout.ready")&&r.status==="ok"||["denied","unavailable","failed","review_required","outcome_unknown","pending"].includes(r.status))?{status:r.status}:null;
+  if(action==="checkout.start"&&keys(r,["status","checkoutStart"])&&r.status==="ok"){
+    const start=record(r.checkoutStart);if(!start)return null;
+    if(keys(start,["state"])&&start.state==="pending")return {status:"ok",checkoutStart:{state:"pending"}};
+    if(!keys(start,["state","url"])||start.state!=="redirect"||typeof start.url!=="string"||start.url.length>2048)return null;
+    try{const u=new URL(start.url);if(u.origin!=="https://checkout.stripe.com"||u.username||u.password||u.hash)return null;}catch{return null;}
+    return {status:"ok",checkoutStart:{state:"redirect",url:start.url}};
+  }
+  if(action==="checkout.present"&&keys(r,["status","checkoutView"])&&r.status==="ok"){
+    const view=record(r.checkoutView);if(!view||!one(view.state,["ready","pending","completed","expired","cancelled"] as const)||
+      typeof view.amountMinor!=="string"||!/^[1-9][0-9]{0,18}$/.test(view.amountMinor)||view.currency!=="USD"||
+      typeof view.brand!=="string"||!view.brand||view.brand.length>120)return null;
+    // First lane permits one bounded principal, not arbitrary cart/credit DTOs.
+    const result:CheckoutPresentation={state:view.state,amountMinor:view.amountMinor,currency:"USD",brand:view.brand};
+    if(view.state==="ready"){
+      const form=record(view.form);
+      if(!keys(view,["state","amountMinor","currency","brand","form"])||!form||!keys(form,["action","proof"])||
+        typeof form.action!=="string"||!/^\/api\/pay\/checkout\/[A-Za-z0-9_-]{43}\/start$/.test(form.action)||
+        typeof form.proof!=="string"||! /^[0-9]{1,16}\.[A-Za-z0-9_-]{43}$/.test(form.proof))return null;
+      result.form={action:form.action,proof:form.proof};
+    }else if(!keys(view,["state","amountMinor","currency","brand"]))return null;
+    return {status:"ok",checkoutView:result};
+  }
+  if(action==="checkout.webhook"&&keys(r,["status","checkoutWebhookStatus"])&&r.status==="ok"&&typeof r.checkoutWebhookStatus==="number"&&[200,400,401,413,429,503].includes(r.checkoutWebhookStatus))
+    return {status:"ok",checkoutWebhookStatus:r.checkoutWebhookStatus};
+  if(action==="checkout.reconcile"&&keys(r,["status","checkoutRecovery"])&&r.status==="ok"){
+    const v=record(r.checkoutRecovery);
+    if(!v||!keys(v,["processed","healed","skipped","remaining","durationMs","partialFailures"])||!count(v.processed)||!count(v.healed)||!count(v.skipped)||
+      !(v.remaining===null||count(v.remaining))||!count(v.durationMs)||!count(v.partialFailures))return null;
+    return {status:"ok",checkoutRecovery:{processed:v.processed,healed:v.healed,skipped:v.skipped,remaining:v.remaining,durationMs:v.durationMs,partialFailures:v.partialFailures}};
+  }
   if(action==="doctor"&&keys(r,["status","checks"])&&["ok","partial","failed"].includes(r.status)){
     const rows=dense(r.checks,checkNames.length);if(!rows)return null;
     const checks:WireCheck[]=[];const seen=new Set<string>();

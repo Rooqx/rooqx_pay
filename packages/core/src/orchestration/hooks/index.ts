@@ -1,3 +1,4 @@
+import {hookPartition,repairJobKey,type CheckoutRecoveryOwner} from "../reconciliation/ownership";
 import { missingDateTurn } from "../../infra/database/queue-turn";
 import { randomInt } from "node:crypto";
 import { sql, type Selectable } from "kysely";
@@ -11,7 +12,7 @@ import { deliverySignal, type DeliverySignal, type SignalResult } from "../../in
 type Db = DatabaseClient<DatabaseSchema>;
 type Tx = DatabaseTransaction<DatabaseSchema>;
 type Row = Selectable<HookDeliveriesTable>;
-type Scope = { readonly projectId: string; readonly environment: "test" | "live" };
+type Scope = { readonly projectId: string; readonly environment: "test" | "live";readonly checkoutOwner?:CheckoutRecoveryOwner };
 type ErrorCode = "callback_failed" | "callback_timeout" | "destination_unavailable" | "lease_expired" | "cancelled";
 type DispatchOutcome = ErrorCode | "undispatched" | null;
 const budgetMs = 5000;
@@ -53,7 +54,7 @@ export interface HookPollResult {
 }
 
 function scopeOf(input: Scope): Scope {
-  const scope = {projectId: input.projectId, environment: input.environment};
+  const scope = {projectId: input.projectId, environment: input.environment,...(input.checkoutOwner?{checkoutOwner:input.checkoutOwner}:{})};
   assertUuidV7(scope.projectId);
   if (scope.environment !== "test" && scope.environment !== "live") throw new RooqxError("VALIDATION_ERROR");
   return scope;
@@ -76,12 +77,12 @@ async function committed<T>(db: Db, work: (tx: Tx) => Promise<T>, deadline = Dat
 
 function scoped(tx: Tx, s: Scope) {
   return tx.db.selectFrom("hook_deliveries").where("project_id", "=", s.projectId)
-    .where("environment", "=", s.environment);
+    .where("environment", "=", s.environment).where(hookPartition("hook_deliveries",s,s.checkoutOwner));
 }
 
 function update(tx: Tx, s: Scope, id: string) {
   return tx.db.updateTable("hook_deliveries").where("project_id", "=", s.projectId)
-    .where("environment", "=", s.environment).where("id", "=", id);
+    .where("environment", "=", s.environment).where("id", "=", id).where(hookPartition("hook_deliveries",s,s.checkoutOwner));
 }
 
 async function claim(db: Db, s: Scope, owner: string, deadline: number, deliveryKey?: string): Promise<Row | undefined> {
@@ -89,7 +90,7 @@ async function claim(db: Db, s: Scope, owner: string, deadline: number, delivery
     // Lock only outbox rows, not financial parents. SKIP LOCKED lets other pollers move on.
     let query = scoped(tx, s).selectAll();
     if (deliveryKey !== undefined) query = query.where("delivery_key", "=", deliveryKey);
-    const missing = deliveryKey === undefined ? await missingDateTurn(tx,s,"repair:due:hooks") : false;
+    const missing = deliveryKey === undefined ? await missingDateTurn(tx,s,s.checkoutOwner?repairJobKey(s.checkoutOwner)+":hooks":"repair:due:hooks") : false;
     const row = await query.where(eb => eb.or([
       eb.and([eb("state", "in", ["pending", "failed"]), eb.or([
         eb("next_reconcile_at", "is", null), eb("next_reconcile_at", "<=", sql<Date>`clock_timestamp()`)
@@ -149,7 +150,7 @@ async function invoke(row: Row, s: Scope, handler: HookHandler | undefined, sign
     timer = setTimeout(() => { resolve("callback_timeout"); controller.abort(); }, budgetMs);
   });
   try {
-    const delivery = {...s, deliveryKey: row.delivery_key, eventKey: row.event_key,
+    const delivery = {projectId:s.projectId,environment:s.environment,deliveryKey: row.delivery_key, eventKey: row.event_key,
       destination: row.destination, receiptId: row.receipt_id, envelope: row.envelope};
     // A timeout cannot undo a host commit. Never persist exception text or acknowledge on timeout.
     const call = Promise.resolve().then(() => {
