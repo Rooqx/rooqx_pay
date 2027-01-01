@@ -66,13 +66,15 @@ export async function insert(c: SqlClient, schema: string, table: string, row: R
 }
 
 /** A full valid financial graph, two customers/accounts, and opaque IDs that remain distinct above 2^53. */
-export function financialGraph(project: string, environment: "test" | "live" = "test") {
+export function financialGraph(project: string, environment: "test" | "live" = "test", operationalDeadline?: Date) {
   const id = generateUuidV7;
   const customer = id(), otherCustomer = id(), account = id(), otherAccount = id();
   const order = id(), revision = id(), session = id(), subscription = id(), plan = id(), occurrence = id();
   const attempt = id(), payment = id(), receipt = id(), refund = id(), bucket = id(), adjustment = id();
   const prefix = id();
   const now = new Date("2026-01-01T00:00:00Z"), later = new Date("2027-01-01T00:00:00Z");
+  // Operational tests can supply a database-relative deadline without moving historical billing facts.
+  const operationalLater = operationalDeadline ?? later;
   const scope = {project_id: project, environment};
   const scoped = (row: Row): Row => ({id: id(), ...scope, ...row});
   const rows: [string, Row][] = [
@@ -87,8 +89,8 @@ export function financialGraph(project: string, environment: "test" | "live" = "
     ["idempotency_keys", scoped({owner_scope: prefix, operation_kind: "checkout", business_key: prefix, hash_version: 1, request_hash: "synthetic", state: "claimed"})],
     ["orders", scoped({id: order, customer_id: customer, external_ref: prefix})],
     ["order_revisions", scoped({id: revision, customer_id: customer, order_id: order, amount_minor: "9007199254740993", currency: "USD", revision: 1, mode: "payment", terms: "{}", terms_hash: "synthetic"})],
-    ["checkout_sessions", scoped({id: session, customer_id: customer, order_id: order, revision_id: revision, expires_at: later, state: "open"})],
-    ["checkout_tokens", scoped({session_id: session, token_hash: Buffer.from(prefix), expires_at: later})],
+    ["checkout_sessions", scoped({id: session, customer_id: customer, order_id: order, revision_id: revision, expires_at: operationalLater, state: "open"})],
+    ["checkout_tokens", scoped({session_id: session, token_hash: Buffer.from(prefix), expires_at: operationalLater})],
     ["subscriptions", scoped({id: subscription, customer_id: customer, account_id: account, plan_key: prefix, plan_revision_id: plan, remote_id: null, auto_renew: true, state: "active"})],
     ["trial_claims", scoped({customer_id: customer, plan_key: prefix, subscription_id: subscription})],
     ["billing_occurrences", scoped({id: occurrence, customer_id: customer, order_id: order, revision_id: revision, account_id: account, subscription_id: subscription, plan_key: prefix, plan_revision_id: plan, invoice_ref: prefix, period_start: now, period_end: later, collection_state: "paid"})],
@@ -97,7 +99,7 @@ export function financialGraph(project: string, environment: "test" | "live" = "
     ["purchase_receipts", scoped({id: receipt, customer_id: customer, order_id: order, payment_id: payment, issued_at: now})],
     ["entitlement_grants", scoped({customer_id: customer, receipt_id: receipt, payment_id: payment, feature_key: prefix, valid_from: now})],
     ["refunds", scoped({id: refund, customer_id: customer, account_id: account, payment_id: payment, amount_minor: "1", currency: "USD", business_key: prefix, provider_ref: prefix, reverse_units: true, status: "pending"})],
-    ["adjustment_cases", scoped({id: adjustment, customer_id: customer, account_id: account, payment_id: payment, case_ref: prefix, kind: "dispute", amount_minor: "1", currency: "USD", state: "open", assigned_to: "synthetic", deadline: later})],
+    ["adjustment_cases", scoped({id: adjustment, customer_id: customer, account_id: account, payment_id: payment, case_ref: prefix, kind: "dispute", amount_minor: "1", currency: "USD", state: "open", assigned_to: "synthetic", deadline: operationalLater})],
     ["payment_events", scoped({customer_id: customer, account_id: account, payment_id: payment, refund_id: refund, case_id: adjustment, fact_key: prefix, kind: "observed", source: "synthetic", correlation_id: id(), observed_at: now, facts: "{}"})],
     ["subscription_events", scoped({customer_id: customer, subscription_id: subscription, fact_key: prefix, kind: "observed", source: "synthetic", correlation_id: id(), observed_at: now, facts: "{}"})],
     ["credit_buckets", scoped({id: bucket, customer_id: customer, receipt_id: receipt, payment_id: payment, original_units: "100", remaining_units: "100"})],
@@ -107,7 +109,7 @@ export function financialGraph(project: string, environment: "test" | "live" = "
     ["hook_deliveries", scoped({event_key: prefix, destination: "synthetic", delivery_key: id(), receipt_id: receipt, envelope: "{}", state: "pending"})],
     ["job_leases", scoped({job_key: prefix})],
     ["recovery_cursors", scoped({account_id: account, stream: prefix})],
-    ["admin_sessions", scoped({session_digest: Buffer.from(prefix), authenticated_at: now, expires_at: later})],
+    ["admin_sessions", scoped({session_digest: Buffer.from(prefix), authenticated_at: now, expires_at: operationalLater})],
     ["login_attempts", scoped({action: "login", ip_hash: Buffer.from(prefix)})],
     ["audit_logs", scoped({action: "synthetic", actor_ref: "synthetic", correlation_id: id(), outcome: "recorded"})]
   ];
