@@ -1,7 +1,7 @@
 import { sql } from "kysely";
 import { readFileSync } from "node:fs";
 import { Pool } from "pg";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import { parseConfig } from "../../src/foundation/config";
 import { createDatabaseClientFromConfig } from "../../src/infra/database/client";
 import type { DatabaseSchema } from "../../src/infra/database/schema";
@@ -20,46 +20,81 @@ let h:PostgresHarness,db:RepairDb,journalDb:RepairDb,cleanupDb:RepairDb;
 const pools:Pool[]=[];
 let projectId:string;
 let graph:ReturnType<typeof financialGraph>;
+let fixtureCleanup:(()=>Promise<void>)|undefined;
+async function disposeFixture() {
+  // Consume ownership before awaiting so failed setup and afterEach cannot double-close.
+  const cleanup=fixtureCleanup;fixtureCleanup=undefined;
+  if(cleanup) await cleanup();
+}
+async function graphFor(environment:"test"|"live"="test") {
+  const future=(await h.client.query<{at:Date}>("SELECT clock_timestamp()+interval '1 day' AS at")).rows[0]!.at;
+  return financialGraph(projectId,environment,future);
+}
+/** Snapshot only the original synthetic graph's operational rows, not unrelated fixture additions. */
+async function baseOperationalRows() {
+  const result=await h.client.query(`SELECT 'capability' AS kind,id,expires_at FROM ${schema}.checkout_tokens
+    WHERE project_id=$1 AND environment='test' AND session_id=$2
+    UNION ALL SELECT 'session',id,expires_at FROM ${schema}.admin_sessions
+    WHERE project_id=$1 AND environment='test' AND id=$3 ORDER BY kind,id`,
+    [projectId,graph.session,graph.rows.find(([table])=>table==="admin_sessions")![1].id]);
+  expect(result.rows).toHaveLength(2);
+  return result.rows;
+}
 const subject=()=>({installationId,projectId,environment:"test" as const,customerId:graph.customer});
 const metadata=()=>({id:id(),jurisdiction:"NG",dueAt:new Date(Date.now()+86400000),reviewerId:id(),
   copyRefs:[id()],recipientRefs:[id()],exceptionRefs:[id()]});
-beforeAll(async()=>{
-  h=await startPostgres();await provision(h);await install(h,schema);
-  projectId=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.projects`)).rows[0]!.id;
-  graph=financialGraph(projectId);await insertGraph(h.client,schema,graph);
-  await h.client.query(`SET search_path TO ${schema}`);
-  await h.client.query(readFileSync(new URL("./privacy-storage.sql",import.meta.url),"utf8"));
-  await h.client.query(`INSERT INTO privacy_scopes(project_id,environment,installation_id) VALUES($1,'test',$2),($1,'live',$2)`,[projectId,installationId]);
-  await h.client.query(`CREATE SCHEMA ${journalSchema}; SET search_path TO ${journalSchema}`);
-  await h.client.query(readFileSync(new URL("./privacy-journal.sql",import.meta.url),"utf8"));
-  await h.client.query(`INSERT INTO privacy_journal_scopes VALUES($1,$2,'test'),($1,$2,'live')`,[installationId,projectId]);
-  await h.client.query(`CREATE ROLE privacy_journal_writer NOLOGIN;
-    GRANT USAGE ON SCHEMA ${journalSchema} TO privacy_journal_writer;
-    GRANT SELECT ON privacy_journal_scopes TO privacy_journal_writer;
-    GRANT SELECT,INSERT ON privacy_suppressions TO privacy_journal_writer;
-    SET search_path TO ${schema};
-    GRANT SELECT,UPDATE(mutex) ON privacy_scopes TO ${roles.runtime};
-    GRANT SELECT,INSERT,UPDATE(outcome,export_facts) ON privacy_requests TO ${roles.runtime};
-    GRANT SELECT,INSERT,UPDATE(released_at,released_by) ON privacy_holds TO ${roles.runtime};
-    GRANT INSERT ON privacy_corrections TO ${roles.runtime};
-    CREATE ROLE privacy_worker NOLOGIN;
-    GRANT USAGE ON SCHEMA ${schema} TO privacy_worker;
-    GRANT SELECT,UPDATE(mutex) ON privacy_scopes TO privacy_worker;
-    GRANT SELECT ON privacy_holds TO privacy_worker;
-    GRANT SELECT,INSERT,UPDATE,DELETE ON privacy_retries TO privacy_worker;
-    GRANT SELECT,DELETE ON checkout_tokens,admin_sessions,login_attempts,privacy_diagnostics TO privacy_worker;
-    GRANT SELECT,UPDATE(safe_response) ON idempotency_keys TO privacy_worker;
-    GRANT SELECT,UPDATE(last_error_code) ON job_leases TO privacy_worker;`);
-  function client(s:string,role:string) {
-    const pool=new Pool({connectionString:h.databaseUrl,max:4,options:`-c role=${role}`});pools.push(pool);
-    return createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",schema:s,database:pool}));
+beforeEach(async()=>{
+  h=await startPostgres();
+  const owned=h,clients:RepairDb[]=[];
+  fixtureCleanup=async()=>{
+    const errors:unknown[]=[];
+    // Database clients must release their borrowed sessions before ending pools or stopping PG.
+    for(const phase of [clients.map(c=>()=>c.close()),pools.splice(0).map(pool=>()=>pool.end()),[()=>owned.stop()]]) {
+      const results=await Promise.allSettled(phase.map(close=>Promise.resolve().then(close)));
+      for(const r of results) if(r.status==="rejected") errors.push(r.reason);
+    }
+    if(errors.length) throw new AggregateError(errors,"privacy fixture teardown failed");
+  };
+  try {
+    await provision(h);await install(h,schema);
+    projectId=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.projects`)).rows[0]!.id;
+    graph=await graphFor();await insertGraph(h.client,schema,graph);
+    await h.client.query(`SET search_path TO ${schema}`);
+    await h.client.query(readFileSync(new URL("./privacy-storage.sql",import.meta.url),"utf8"));
+    await h.client.query(`INSERT INTO privacy_scopes(project_id,environment,installation_id) VALUES($1,'test',$2),($1,'live',$2)`,[projectId,installationId]);
+    await h.client.query(`CREATE SCHEMA ${journalSchema}; SET search_path TO ${journalSchema}`);
+    await h.client.query(readFileSync(new URL("./privacy-journal.sql",import.meta.url),"utf8"));
+    await h.client.query(`INSERT INTO privacy_journal_scopes VALUES($1,$2,'test'),($1,$2,'live')`,[installationId,projectId]);
+    await h.client.query(`CREATE ROLE privacy_journal_writer NOLOGIN;
+      GRANT USAGE ON SCHEMA ${journalSchema} TO privacy_journal_writer;
+      GRANT SELECT ON privacy_journal_scopes TO privacy_journal_writer;
+      GRANT SELECT,INSERT ON privacy_suppressions TO privacy_journal_writer;
+      SET search_path TO ${schema};
+      GRANT SELECT,UPDATE(mutex) ON privacy_scopes TO ${roles.runtime};
+      GRANT SELECT,INSERT,UPDATE(outcome,export_facts) ON privacy_requests TO ${roles.runtime};
+      GRANT SELECT,INSERT,UPDATE(released_at,released_by) ON privacy_holds TO ${roles.runtime};
+      GRANT INSERT ON privacy_corrections TO ${roles.runtime};
+      CREATE ROLE privacy_worker NOLOGIN;
+      GRANT USAGE ON SCHEMA ${schema} TO privacy_worker;
+      GRANT SELECT,UPDATE(mutex) ON privacy_scopes TO privacy_worker;
+      GRANT SELECT ON privacy_holds TO privacy_worker;
+      GRANT SELECT,INSERT,UPDATE,DELETE ON privacy_retries TO privacy_worker;
+      GRANT SELECT,DELETE ON checkout_tokens,admin_sessions,login_attempts,privacy_diagnostics TO privacy_worker;
+      GRANT SELECT,UPDATE(safe_response) ON idempotency_keys TO privacy_worker;
+      GRANT SELECT,UPDATE(last_error_code) ON job_leases TO privacy_worker;`);
+    function client(s:string,role:string) {
+      const pool=new Pool({connectionString:h.databaseUrl,max:4,options:`-c role=${role}`});pools.push(pool);
+      const result=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",schema:s,database:pool}));
+      clients.push(result);return result;
+    }
+    db=client(schema,roles.runtime);journalDb=client(journalSchema,"privacy_journal_writer");cleanupDb=client(schema,"privacy_worker");
+  } catch(setupError) {
+    try {await disposeFixture();}
+    catch(cleanupError) {throw new AggregateError([setupError,cleanupError],"privacy fixture setup and teardown failed");}
+    throw setupError;
   }
-  db=client(schema,roles.runtime);journalDb=client(journalSchema,"privacy_journal_writer");cleanupDb=client(schema,"privacy_worker");
 });
-afterAll(async()=>{
-  await Promise.allSettled([db?.close(),journalDb?.close(),cleanupDb?.close()]);
-  await Promise.allSettled(pools.map(p=>p.end()));await h?.stop();
-});
+afterEach(disposeFixture);
 test("T30 contact hold, release, restore and scoped export preserve financial evidence",async()=>{
   const s=subject(), actor={...s,requesterId:id(),operatorId:id(),permissions:["access","correct","erase","hold","release"] as const};
   const journal=postgresSuppressionJournal(journalDb);
@@ -92,6 +127,9 @@ test("T30 contact hold, release, restore and scoped export preserve financial ev
 });
 test("bounded fenced cleanup preserves held and deduplication rows, resumes after release",async()=>{
   const scope=subject(), cacheId=id(), diagnosticId=id(), holdId=id();
+  const unrelated=await baseOperationalRows();
+  // Only this case may introduce eligible cleanup work.
+  expect(await postgresCleanupStore(cleanupDb,installationId).backlog(scope,new AbortController().signal)).toEqual({remaining:0,oldestAt:null});
   await h.client.query(`INSERT INTO ${schema}.idempotency_keys(id,project_id,environment,owner_scope,operation_kind,business_key,hash_version,request_hash,state,cache_until,safe_response)
     VALUES($1,$2,'test','synthetic','checkout','privacy',1,'digest','completed',clock_timestamp()-interval '1 day','{"status":"ok"}')`,[cacheId,projectId]);
   await h.client.query(`INSERT INTO ${schema}.privacy_diagnostics(id,project_id,environment,created_at,expires_at,approval_ref,ciphertext)
@@ -106,16 +144,21 @@ test("bounded fenced cleanup preserves held and deduplication rows, resumes afte
   expect((await h.client.query(`SELECT safe_response,request_hash FROM ${schema}.idempotency_keys WHERE id=$1`,[cacheId])).rows[0]).toEqual({safe_response:null,request_hash:"digest"});
   expect(await processor.backlog(scope,context.signal)).toMatchObject({remaining:1});
   expect(await processor.work(context)).toMatchObject({processed:0});
+  expect((await h.client.query(`SELECT id FROM ${schema}.privacy_diagnostics WHERE id=$1`,[diagnosticId])).rows).toEqual([{id:diagnosticId}]);
+  expect(await baseOperationalRows()).toEqual(unrelated);
   await h.client.query(`UPDATE ${schema}.privacy_holds SET released_at=clock_timestamp(),released_by=$2 WHERE id=$1`,[holdId,id()]);
   expect(await processor.work(context)).toMatchObject({processed:1,healed:1});
   expect(await processor.work(context)).toMatchObject({processed:0});
   expect(await processor.backlog(scope,context.signal)).toEqual({remaining:0,oldestAt:null});
+  expect((await h.client.query(`SELECT id FROM ${schema}.privacy_diagnostics WHERE id=$1`,[diagnosticId])).rows).toEqual([]);
+  expect(await baseOperationalRows()).toEqual(unrelated);
   await h.client.query(`UPDATE ${schema}.job_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1`,[lease.id]);
   expect(await processor.work(context)).toMatchObject({processed:0,error:"partial_failure"});
 });
 
 test("concurrent cleanup sees committed hold and leaves unrelated eligible work",async()=>{
   const scope=subject(), held=id(),other=id(),live=id(),holdId=id();
+  const unrelated=await baseOperationalRows();
   for(const [key,environment] of [[held,"test"],[other,"test"],[live,"live"]]) {
     await h.client.query(`INSERT INTO ${schema}.admin_sessions(id,project_id,environment,session_digest,authenticated_at,expires_at)
       VALUES($1,$2,$3,$4,clock_timestamp()-interval '2 days',clock_timestamp()-interval '1 day')`,[key,projectId,environment,Buffer.from(key!)]);
@@ -140,11 +183,13 @@ test("concurrent cleanup sees committed hold and leaves unrelated eligible work"
     expect(waiting).toBe(true);
     expect(await working).toMatchObject({processed:1,healed:1});
     expect((await h.client.query(`SELECT id FROM ${schema}.admin_sessions WHERE id=ANY($1::uuid[]) ORDER BY id`,[[held,other,live]])).rows.map(r=>r.id)).toEqual([held,live].sort());
+    expect(await baseOperationalRows()).toEqual(unrelated);
   } finally {await writer.query("ROLLBACK");await h.close(writer);}
 });
 
 test("mutation rollback persists safe retry and unrelated cleanup progresses",async()=>{
   const scope=subject(),first=id(),second=id();
+  const unrelated=await baseOperationalRows();
   for(const key of [first,second]) {
     await h.client.query(`INSERT INTO ${schema}.login_attempts(id,project_id,environment,action,ip_hash,created_at)
       VALUES($1,$2,'test','synthetic',$3,'2020-01-01')`,[key,projectId,Buffer.from(key)]);
@@ -166,6 +211,8 @@ test("mutation rollback persists safe retry and unrelated cleanup progresses",as
   await h.client.query(`UPDATE ${schema}.privacy_retries SET next_at=clock_timestamp()-interval '1 minute' WHERE record_id=$1`,[first]);
   expect(await createCleanupProcessor(adapter).work(context)).toMatchObject({processed:1,healed:1});
   expect((await h.client.query(`SELECT 1 FROM ${schema}.privacy_retries WHERE record_id=$1`,[first])).rows).toHaveLength(0);
+  expect((await h.client.query(`SELECT id FROM ${schema}.login_attempts WHERE id=ANY($1::uuid[])`,[[first,second]])).rows).toEqual([]);
+  expect(await baseOperationalRows()).toEqual(unrelated);
   await expect(restoreContactSuppressions(db,postgresSuppressionJournal(journalDb),{...scope,installationId:"forged"},context.signal)).rejects.toThrow();
 });
 
@@ -185,6 +232,10 @@ test("C2 lost journal acknowledgment leaves a durable request for an exact retry
 test("C1 caller mutation during paging cannot change the scope and empty wrong binding fails",async()=>{
   const s={...subject(),environment:"test" as "test"|"live"};
   const journal=postgresSuppressionJournal(journalDb);
+  const actor={...s,requesterId:id(),operatorId:id(),permissions:["erase"] as const};
+  const service=createRightsService(db,installationId,async()=>actor,journal,async()=>{});
+  expect(await service.eraseContact(s,metadata())).toBe("scrubbed");
+  expect(await journal.contains(s)).toBe(true);
   await h.client.query(`UPDATE ${schema}.customers SET contact_ciphertext=$1 WHERE id=$2`,[Buffer.from("synthetic-restore"),s.customerId]);
   await restoreContactSuppressions(db,{...journal,async page(scope,after,n){
     const rows=await journal.page(scope,after,n);s.environment="live";return rows;
@@ -259,7 +310,7 @@ test("C3 ordinary runtime stays restricted while the shared sweep generation fen
 });
 
 test("C2 pending approval blocks contact correction and readiness before journal publication",async()=>{
-  const g=financialGraph(projectId);await insertGraph(h.client,schema,g);
+  const g=await graphFor();await insertGraph(h.client,schema,g);
   const s={...subject(),customerId:g.customer},r=metadata(),journal=postgresSuppressionJournal(journalDb);
   const actor={...s,requesterId:id(),operatorId:id(),permissions:["erase","correct"] as const};
   const unavailable=createRightsService(db,installationId,async()=>actor,{...journal,async record(){throw Error("synthetic-journal-offline");}},async()=>{});
@@ -293,7 +344,7 @@ test("C2 failed protected export recovers the same scoped facts and request iden
 });
 
 test("T30 separate pre-erasure application snapshot, current holds and journal gate access and dispatch",async()=>{
-  const g=financialGraph(projectId),live=financialGraph(projectId,"live");
+  const g=await graphFor(),live=await graphFor("live");
   await insertGraph(h.client,schema,g);await insertGraph(h.client,schema,live);
   const s={...subject(),customerId:g.customer},held={...s,customerId:g.otherCustomer};
   const journal=postgresSuppressionJournal(journalDb),snapshot="privacy_snapshot",restored="privacy_restored";
@@ -384,7 +435,7 @@ test("C3 fence expiry during mutation rolls back and replacement generation resu
 });
 
 test("C2 failure after contact mutation rolls back the scrub but retains attributed intent",async()=>{
-  const g=financialGraph(projectId);await insertGraph(h.client,schema,g);
+  const g=await graphFor();await insertGraph(h.client,schema,g);
   const s={...subject(),customerId:g.customer},r=metadata(),journal=postgresSuppressionJournal(journalDb);
   const actor={...s,requesterId:id(),operatorId:id(),permissions:["erase"] as const};
   const service=createRightsService(db,installationId,async()=>actor,journal,async()=>{});
@@ -404,4 +455,44 @@ test("C2 failure after contact mutation rolls back the scrub but retains attribu
   }
   expect(await service.eraseContact(s,r)).toBe("scrubbed");
   expect(await service.eraseContact(s,r)).toBe("scrubbed");
+});
+
+test("privacy fixture expiry uses database time and cleanup advances only the eligible identity",async()=>{
+  const scope=subject(),signal=new AbortController().signal;
+  const token=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.checkout_tokens WHERE project_id=$1 AND environment='test'`,[projectId])).rows[0]!.id;
+  const session=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.admin_sessions WHERE project_id=$1 AND environment='test'`,[projectId])).rows[0]!.id;
+  const store=postgresCleanupStore(cleanupDb,installationId), applied:string[]=[];
+  const processor=createCleanupProcessor({...store,async apply(tx,s,target){
+    const changed=await store.apply(tx,s,target);
+    if(changed) applied.push(target.kind+":"+target.id);
+    return changed;
+  }});
+  const lease=(await acquireLease(db,scope,"privacy-boundary"))!;
+  const context={...scope,job:lease,limit:2,deadline:Date.now()+30000,signal,
+    commit:<T>(fn:Parameters<typeof withFence<T>>[2])=>withFence(cleanupDb,[lease],fn)};
+  async function setBoundary(table:"checkout_tokens"|"admin_sessions",key:string,offset:"1 day"|"0 seconds"|"-1 second"){
+    const result=await h.client.query<{relation:number}>(`UPDATE ${schema}.${table}
+      SET expires_at=statement_timestamp()+$1::interval WHERE project_id=$2 AND environment='test' AND id=$3
+      RETURNING CASE WHEN expires_at<statement_timestamp() THEN -1 WHEN expires_at=statement_timestamp() THEN 0 ELSE 1 END AS relation`,[offset,projectId,key]);
+    expect(result.rowCount).toBe(1);
+    return result.rows[0]!.relation;
+  }
+  expect(await processor.backlog(scope,signal)).toEqual({remaining:0,oldestAt:null});
+  expect(await setBoundary("checkout_tokens",token,"1 day")).toBe(1);
+  expect(await processor.work(context)).toMatchObject({processed:0,healed:0});
+  expect(await setBoundary("checkout_tokens",token,"0 seconds")).toBe(0);
+  expect(await processor.backlog(scope,signal)).toMatchObject({remaining:1});
+  expect(await processor.work(context)).toMatchObject({processed:1,healed:1,error:null});
+  expect(applied).toEqual(["capability:"+token]);
+  expect((await h.client.query(`SELECT id FROM ${schema}.admin_sessions WHERE id=$1`,[session])).rows).toEqual([{id:session}]);
+  expect(await setBoundary("admin_sessions",session,"-1 second")).toBe(-1);
+  expect(await processor.work(context)).toMatchObject({processed:1,healed:1,error:null});
+  expect(applied).toEqual(["capability:"+token,"session:"+session]);
+  expect(await processor.work(context)).toMatchObject({processed:0,healed:0});
+  expect(await processor.backlog(scope,signal)).toEqual({remaining:0,oldestAt:null});
+  expect((await h.client.query(`SELECT id FROM ${schema}.checkout_tokens WHERE id=$1`,[token])).rows).toEqual([]);
+  expect((await h.client.query(`SELECT id FROM ${schema}.admin_sessions WHERE id=$1`,[session])).rows).toEqual([]);
+  for(const table of ["purchase_receipts","credit_ledger_entries","refunds","adjustment_cases","subscription_events"]) {
+    expect((await h.client.query(`SELECT count(*)::int AS n FROM ${schema}.${table}`)).rows[0]!.n).toBe(1);
+  }
 });
