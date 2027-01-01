@@ -58,7 +58,7 @@ case "$lane" in
       gate production-store env RQXP042_EVIDENCE="$ev/production-store" bash apps/playground/test/run-prod.sh
     fi;;
   cli)
-    gate cli-native node --test packages/cli/test/doctor-native.test.mjs packages/cli/test/files-native.test.mjs packages/cli/test/operations.test.mjs packages/cli/test/correction-01.test.mjs packages/cli/test/fixture-admission.test.mjs packages/cli/test/string-object.test.mjs
+    gate cli-native node --experimental-transform-types --test packages/cli/test/doctor-native.test.mjs packages/cli/test/files-native.test.mjs packages/cli/test/operations.test.mjs packages/cli/test/correction-01.test.mjs packages/cli/test/fixture-admission.test.mjs packages/cli/test/string-object.test.mjs
     gate cli-packed node --test packages/cli/test/packed.test.mjs
     gate guidance node --test packages/cli/test/guidance/*.test.mjs
     if command -v docker >/dev/null && docker info >/dev/null 2>&1; then gate cli-postgres node --experimental-transform-types --test packages/cli/test/operations-postgres.test.mjs; else blocked cli-postgres 'Official PostgreSQL fixture Docker unavailable'; fi;;
