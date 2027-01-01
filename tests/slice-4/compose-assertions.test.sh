@@ -38,11 +38,14 @@ docker(){
           esac;;
         grep*)
           case "$scenario" in
-            marker_match) echo /app/leaked.txt; return 0;;
-            grep_error) return 2;;
-            inconsistent_grep) echo /app/leaked.txt; return 1;;
-            empty_match) return 0;;
-            *) return 1;;
+            marker_match) echo /app/leaked.txt; echo COMPOSE_GREP_STATUS=0; return 0;;
+            grep_error) echo COMPOSE_GREP_STATUS=2; return 2;;
+            inconsistent_grep) echo /app/leaked.txt; echo COMPOSE_GREP_STATUS=1; return 1;;
+            empty_match) echo COMPOSE_GREP_STATUS=0; return 0;;
+            docker_error_one) echo 'Docker exec error' >&2; return 1;;
+            silent_exec_error) return 1;;
+            grep_warning) echo COMPOSE_GREP_STATUS=1; echo 'scan warning' >&2; return 1;;
+            *) echo COMPOSE_GREP_STATUS=1; return 1;;
           esac;;
         *) return 2;;
       esac;;
@@ -79,11 +82,12 @@ app_value=$valid_pg
 test_control 1 duplicate-container-id compose_capture_container_ids
 unset app_value
 compose_capture_container_ids
-for scenario in clean root invalid_uid missing_uid uid_failure valid_uid_failure find_failure forbidden_file marker_match grep_error inconsistent_grep empty_match; do
+for scenario in clean root invalid_uid missing_uid uid_failure valid_uid_failure find_failure forbidden_file marker_match grep_error inconsistent_grep empty_match docker_error_one silent_exec_error grep_warning; do
   expected=1; [[ $scenario != clean ]] || expected=0
   test_control "$expected" "runtime-$scenario" compose_assert_runtime_files "$app" "$work" "$marker"
 done
 scenario=clean
+test_control 1 unavailable-scan-output compose_expect_no_match "$fixture/absent-dir/scan" local grep -F -- "$marker" "$fixture/control.stdout"
 for observation in history denied; do
   printf 'safe text\n' > "$fixture/$observation"
   test_control 0 "$observation-clean" compose_expect_no_match "$fixture/scan" "$observation" grep -aF -- "$marker" "$fixture/$observation"

@@ -67,7 +67,7 @@ case "$lane" in
       gate compose-assertion-controls bash tests/slice-4/compose-assertions.test.sh
       gate compose-negative bash -c 'source tests/slice-4/compose-assertions.sh; rc=0; env RQXP045_NEGATIVE=compose bash tests/slice-4/compose.sh > "$RQXP045_NEG_LOG" 2>&1 || rc=$?; cat "$RQXP045_NEG_LOG"; compose_assert_negative_result "$rc" "$RQXP045_NEG_LOG"'
       if [[ $(cat "$ev/compose-negative.exit") == 0 && $(cat "$ev/compose-assertion-controls.exit") == 0 ]]; then
-        gate compose bash tests/slice-4/compose.sh
+        gate compose env -u RQXP045_NEGATIVE bash tests/slice-4/compose.sh
       else blocked compose 'Required negative or assertion control failed'; fi
     else blocked compose 'Docker/Compose unavailable'; fi;;
   compatibility)

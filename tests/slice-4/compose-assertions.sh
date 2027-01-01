@@ -18,9 +18,17 @@ compose_capture_container_ids(){
 # A correct search must actually exit 1 (no match), not 0 (match) or 2/error.
 # Check the complete captured stream rather than ignoring partial output.
 compose_expect_no_match(){
-  local output=$1 description=$2 rc=0; shift 2
-  if "$@" > "$output"; then rc=0; else rc=$?; fi
-  if [[ $rc != 1 || ! -f $output || -s $output ]]; then
+  local output=$1 description=$2 rc=0 out_fd err_fd; shift 2
+  # Open separately so a failed redirection cannot be interpreted as grep 1.
+  exec {out_fd}> "$output" || { compose_assertion_failed "$description output unavailable"; return 1; }
+  if ! exec {err_fd}> "$output.stderr"; then
+    exec {out_fd}>&-
+    compose_assertion_failed "$description error output unavailable"; return 1
+  fi
+  if "$@" >&"$out_fd" 2>&"$err_fd"; then rc=0; else rc=$?; fi
+  exec {out_fd}>&-
+  exec {err_fd}>&-
+  if [[ $rc != 1 || ! -f $output || -s $output || ! -f $output.stderr || -s $output.stderr ]]; then
     compose_assertion_failed "$description search did not prove absence"; return 1
   fi
 }
@@ -37,8 +45,17 @@ compose_assert_runtime_files(){
   if [[ ! -f $output_dir/find || -s $output_dir/find ]]; then
     compose_assertion_failed 'runtime forbidden file present'; return 1
   fi
-  compose_expect_no_match "$output_dir/scan" 'runtime sentinel' \
-    docker exec "$container" sh -c 'grep -aR -l -- "$1" /app' sh "$sentinel" || return 1
+  # Docker can itself return 1 without starting grep. Require the in-container
+  # shell receipt as well as a no-match result and completely empty diagnostics.
+  local rc=0
+  if docker exec "$container" sh -c 'grep -aR -l -- "$1" /app; rc=$?; printf "COMPOSE_GREP_STATUS=%s\n" "$rc"; exit "$rc"' sh "$sentinel" > "$output_dir/scan" 2> "$output_dir/scan.stderr"; then rc=0; else rc=$?; fi
+  # Do not use ! to capture status: it inverts Docker's actual result.
+  if [[ $rc != 1 || ! -f $output_dir/scan || ! -f $output_dir/scan.stderr || -s $output_dir/scan.stderr ]]; then
+    compose_assertion_failed 'runtime sentinel search did not prove absence'; return 1
+  fi
+  if ! printf 'COMPOSE_GREP_STATUS=1\n' | cmp -s - "$output_dir/scan"; then
+    compose_assertion_failed 'runtime sentinel receipt missing or contaminated'; return 1
+  fi
   printf 'COMPOSE_RUNTIME_NONROOT_UID=%s\n' "$uid"
   echo COMPOSE_RUNTIME_FILE_AND_MARKER_SCANS_OK
 }
@@ -50,9 +67,11 @@ compose_assert_negative_result(){
   if [[ $rc != 1 || ! -f $log ]]; then
     compose_assertion_failed 'unexpected negative exit'; return 1
   fi
-  grep -Fxq 'AssertionError: COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION' "$log" || { compose_assertion_failed 'expected negative assertion absent'; return 1; }
-  grep -Fxq 'COMPOSE_CLEANUP_OK' "$log" || { compose_assertion_failed 'negative cleanup absent'; return 1; }
+  local expected_assertion expected_cleanup
+  expected_assertion=$(grep -Fx 'AssertionError: COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION' "$log") || { compose_assertion_failed 'expected negative assertion absent'; return 1; }
+  expected_cleanup=$(grep -Fx 'COMPOSE_CLEANUP_OK' "$log") || { compose_assertion_failed 'negative cleanup absent'; return 1; }
+  [[ $expected_assertion == 'AssertionError: COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION' && $expected_cleanup == 'COMPOSE_CLEANUP_OK' ]] || { compose_assertion_failed 'duplicate negative receipts'; return 1; }
   compose_expect_no_match "$log.scan" 'negative cleanup failure' grep -F -- 'COMPOSE_CLEANUP_FAILED' "$log" || return 1
   compose_expect_no_match "$log.scan" 'negative success' grep -F -- 'COMPOSE_REAL_PG16_NONROOT_DISABLED_API_OK' "$log" || return 1
-  rm -f -- "$log.scan" || return 1
+  rm -f -- "$log.scan" "$log.scan.stderr" || return 1
 }
