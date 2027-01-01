@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
+source "$root/tests/slice-4/compose-assertions.sh"
 command -v docker >/dev/null && docker info >/dev/null && docker compose version >/dev/null || { echo 'BLOCKED: Docker/Compose daemon unavailable'; exit 77; }
 work=$(mktemp -d /tmp/rqxp045-compose-XXXXXXXX)
 project="rqxp045$(basename "$work" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | tail -c 8)"
@@ -26,12 +27,27 @@ export DATABASE_URL="" RQXP_PROJECT_ID="" RQXP_INSTALLATION_ID="" RQXP_READINESS
 export STRIPE_SECRET_KEY="$marker" UNRELATED_PRIVATE="$marker"
 compose=(docker compose --project-name "$project" --project-directory "$work/source" -f "$work/source/compose.yaml")
 cleanup(){
-  rc=$?; trap - EXIT
-  "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || rc=1
-  if ! containers=$(docker ps -aq --filter "label=com.docker.compose.project=$project") || ! volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project") || [[ -n $containers || -n $volumes ]]; then echo "COMPOSE_CLEANUP_FAILED"; rc=1; else echo "COMPOSE_CLEANUP_OK"; fi
+  local rc=$? cleanup_rc=0 containers volumes networks images
+  trap - EXIT
+  "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || cleanup_rc=1
+  containers=$(docker ps -aq --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+  volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+  networks=$(docker network ls -q --filter "label=com.docker.compose.project=$project") || cleanup_rc=1
+  [[ -z $containers && -z $volumes && -z $networks ]] || cleanup_rc=1
   # Only this unique project's build tag is removed, never shared base images.
-  if docker image inspect "$project-standalone" >/dev/null 2>&1; then docker image rm "$project-standalone" >/dev/null 2>&1 || rc=1; fi
-  rm -rf -- "$work"
+  images=$(docker image ls -q --filter "reference=$project-standalone:latest") || cleanup_rc=1
+  if [[ -n $images ]]; then docker image rm "$project-standalone" >/dev/null 2>&1 || cleanup_rc=1; fi
+  images=$(docker image ls -q --filter "reference=$project-standalone:latest") || cleanup_rc=1
+  [[ -z $images ]] || cleanup_rc=1
+  rm -rf -- "$work" || cleanup_rc=1
+  [[ ! -e $work ]] || cleanup_rc=1
+  if [[ $cleanup_rc != 0 ]]; then echo COMPOSE_CLEANUP_FAILED; exit 2; fi
+  echo COMPOSE_CLEANUP_OK
+  # Print the final positive receipt only after every assertion and cleanup.
+  if [[ $rc == 0 ]]; then
+    if [[ ${runtime_verified:-0} == 1 ]]; then echo COMPOSE_REAL_PG16_NONROOT_DISABLED_API_OK
+    else echo COMPOSE_INCOMPLETE >&2; rc=1; fi
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -41,14 +57,13 @@ import json,sys
 obj=json.load(open(sys.argv[1]))
 # Mutate the observed projection only to prove the allowlist assertion detects a leak.
 if sys.argv[3]=='compose': obj['services']['postgres']['environment']['UNRELATED_PRIVATE']=sys.argv[2]
-assert set(obj['services']['postgres']['environment'])=={'POSTGRES_USER','POSTGRES_PASSWORD','POSTGRES_DB'}
+assert set(obj['services']['postgres']['environment'])=={'POSTGRES_USER','POSTGRES_PASSWORD','POSTGRES_DB'}, 'COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION'
 assert sys.argv[2] not in json.dumps(obj)
 print('COMPOSE_RENDERED_ENV_ALLOWLIST_OK')
 PY
 "${compose[@]}" up --build -d --wait --wait-timeout 180
-pg=$("${compose[@]}" ps -q postgres)
-app=$("${compose[@]}" ps -q standalone)
-test -n "$pg" && test -n "$app"
+compose_capture_container_ids
+printf 'COMPOSE_CONTAINER_IDS_VALID postgres=%s standalone=%s\n' "$pg" "$app"
 docker inspect --format '{{json .Config.Env}}' "$pg" > "$work/pg-env.json"
 docker inspect --format '{{json .Config.Env}}' "$app" > "$work/app-env.json"
 python3 - "$work/pg-env.json" "$work/app-env.json" "$marker" <<'PY'
@@ -61,14 +76,12 @@ for name in ('STRIPE_SECRET_KEY','UNRELATED_PRIVATE','ROOQX_ADMIN_SECRET','DATAB
 print('COMPOSE_RUNTIME_ENV_ALLOWLIST_OK')
 PY
 "${compose[@]}" exec -T postgres psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'SHOW server_version_num' | grep -E '^16[0-9]{4}$'
-test "$(docker exec "$app" id -u)" != 0
-test -z "$(docker exec "$app" sh -c 'find /app -type f \( -name ".env*" -o -name "*.key" -o -name "*.map" \) -print -quit')"
-scan_rc=0
-docker exec "$app" sh -c 'grep -aR -l -- "$1" /app 2>/dev/null' sh "$marker" > "$work/scan" || scan_rc=$?
-test "$scan_rc" = 1 && test ! -s "$work/scan"
+compose_assert_runtime_files "$app" "$work" "$marker"
 image=$(docker inspect --format '{{.Image}}' "$app")
+[[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
 docker history --no-trunc --format '{{.CreatedBy}}' "$image" > "$work/history"
-if grep -Fq "$marker" "$work/history"; then echo "sentinel found in history"; exit 1; fi
+compose_expect_no_match "$work/history-scan" 'image history sentinel' grep -aF -- "$marker" "$work/history"
+echo COMPOSE_IMAGE_HISTORY_SENTINEL_ABSENT
 # Check actual final image layers too, including files removed in later layers.
 docker image save -o "$work/image.tar" "$image"
 python3 - "$work/image.tar" "$marker" <<'PY'
@@ -88,6 +101,9 @@ with tarfile.open(sys.argv[1]) as image:
 print('COMPOSE_IMAGE_LAYER_SENTINEL_ABSENT')
 PY
 curl -fsS "$RQXP_APP_ORIGIN/healthz" | python3 -c 'import json,sys;assert json.load(sys.stdin)=={"status":"ok"}'
-test "$(curl -sS -o "$work/denied" -w '%{http_code}' "$RQXP_APP_ORIGIN/api/pay/admin/session")" = 403
-if grep -Fq "$marker" "$work/denied"; then echo 'sentinel in response'; exit 1; fi
-echo 'COMPOSE_REAL_PG16_NONROOT_DISABLED_API_OK'
+echo COMPOSE_HEALTH_OK
+denied_status=$(curl -sS -o "$work/denied" -w '%{http_code}' "$RQXP_APP_ORIGIN/api/pay/admin/session")
+test "$denied_status" = 403
+compose_expect_no_match "$work/denied-scan" 'denied response sentinel' grep -aF -- "$marker" "$work/denied"
+echo COMPOSE_DISABLED_ADMIN_403_SENTINEL_ABSENT
+runtime_verified=1
