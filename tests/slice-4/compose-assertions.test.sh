@@ -19,6 +19,13 @@ fixture_compose(){
   esac
 }
 docker(){
+  if [[ $1 == exec && $2 == -i && $4 == node ]]; then
+    case "$scenario" in
+      link_error) echo COMPOSE_LINK_COVERAGE_FAILED >&2; return 1;;
+      link_no_receipt) return 0;;
+      *) echo 'COMPOSE_LINK_COVERAGE_OK files=2 valid=1 dangling=1'; return 0;;
+    esac
+  fi
   case "$3" in
     id)
       case "$scenario" in
@@ -82,7 +89,7 @@ app_value=$valid_pg
 test_control 1 duplicate-container-id compose_capture_container_ids
 unset app_value
 compose_capture_container_ids
-for scenario in clean root invalid_uid missing_uid uid_failure valid_uid_failure find_failure forbidden_file marker_match grep_error inconsistent_grep empty_match docker_error_one silent_exec_error grep_warning; do
+for scenario in clean root invalid_uid missing_uid uid_failure valid_uid_failure find_failure forbidden_file marker_match grep_error inconsistent_grep empty_match docker_error_one silent_exec_error grep_warning link_error link_no_receipt; do
   expected=1; [[ $scenario != clean ]] || expected=0
   test_control "$expected" "runtime-$scenario" compose_assert_runtime_files "$app" "$work" "$marker"
 done
@@ -105,4 +112,27 @@ printf '%s\n' 'AssertionError: COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION' COMP
 test_control 1 negative-without-cleanup compose_assert_negative_result 1 "$fixture/negative"
 printf '%s\n' 'AssertionError: COMPOSE_RENDERED_PG_ENV_ALLOWLIST_VIOLATION' COMPOSE_CLEANUP_OK COMPOSE_REAL_PG16_NONROOT_DISABLED_API_OK > "$fixture/negative"
 test_control 1 negative-with-false-positive compose_assert_negative_result 1 "$fixture/negative"
+# Real disposable filesystem controls are additional to the command doubles.
+tree="$fixture/tree"
+mkdir -p "$tree/physical"
+printf '%s\n' harmless > "$tree/physical/record"
+ln -s physical "$tree/alias"
+ln -s physical/absent "$tree/dangling"
+actual_links(){ compose_verify_link_coverage "$fixture" node --input-type=module - "$tree" < "$compose_link_program"; }
+actual_scan(){ compose_verify_physical_scan "$fixture" sh -c "$compose_grep_program" sh "$marker" "$tree"; }
+test_control 0 actual-dangling-and-internal-link-coverage actual_links
+test_control 0 actual-clean-with-dangling-link actual_scan
+printf '%s\n' "$marker" > "$tree/physical/record"
+test_control 1 actual-marker-in-physical-internal-target actual_scan
+printf '%s\n' harmless > "$tree/physical/record"
+printf '%s\n' "$marker" > "$fixture/outside"
+ln -s "$fixture/outside" "$tree/escape"
+test_control 1 actual-readable-escaping-link actual_links
+rm "$tree/escape"
+ln -s loop "$tree/loop"
+test_control 1 actual-loop-link-error actual_links
+rm "$tree/loop"
+rm -r "$tree"
+test_control 1 actual-missing-root-link-error actual_links
+test_control 1 actual-missing-root-scan-error actual_scan
 printf 'COMPOSE_ASSERTION_CONTROLS_PASS %s\n' "$count"

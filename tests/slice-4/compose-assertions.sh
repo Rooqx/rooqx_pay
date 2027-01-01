@@ -33,6 +33,35 @@ compose_expect_no_match(){
   fi
 }
 
+# A physical recursive walk scans each regular file in /app without following
+# nonexistent PNPM links. Existing symlink targets must resolve inside the
+# scanned root; a link that escapes, loops or cannot be checked fails closed.
+compose_link_program="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/compose-link-coverage.mjs"
+compose_grep_program='grep -ar -l -- "$1" "$2"; rc=$?; printf "COMPOSE_GREP_STATUS=%s\n" "$rc"; exit "$rc"'
+
+compose_verify_link_coverage(){
+  local output_dir=$1 rc=0 receipt; shift
+  if "$@" > "$output_dir/links" 2> "$output_dir/links.stderr"; then rc=0; else rc=$?; fi
+  receipt=$(cat "$output_dir/links") || return 1
+  if [[ $rc != 0 || ! -f $output_dir/links.stderr || -s $output_dir/links.stderr || ! $receipt =~ ^COMPOSE_LINK_COVERAGE_OK\ files=[1-9][0-9]*\ valid=[0-9]+\ dangling=[0-9]+$ ]]; then
+    compose_assertion_failed 'runtime symlink coverage incomplete'; return 1
+  fi
+  printf '%s\n' "$receipt"
+}
+
+compose_verify_physical_scan(){
+  local output_dir=$1 rc=0; shift
+  if "$@" > "$output_dir/scan" 2> "$output_dir/scan.stderr"; then rc=0; else rc=$?; fi
+  # Docker can return 1 without starting grep. Require the exact scanner
+  # completion receipt, status 1 and empty diagnostics as well as no match.
+  if [[ $rc != 1 || ! -f $output_dir/scan || ! -f $output_dir/scan.stderr || -s $output_dir/scan.stderr ]]; then
+    compose_assertion_failed "runtime sentinel search did not prove absence (status $rc)"; return 1
+  fi
+  if ! printf 'COMPOSE_GREP_STATUS=1\n' | cmp -s - "$output_dir/scan"; then
+    compose_assertion_failed 'runtime sentinel receipt missing or contaminated'; return 1
+  fi
+}
+
 compose_assert_runtime_files(){
   local container=$1 output_dir=$2 sentinel=$3 uid
   uid=$(docker exec "$container" id -u) || { compose_assertion_failed 'UID command failed'; return 1; }
@@ -45,17 +74,8 @@ compose_assert_runtime_files(){
   if [[ ! -f $output_dir/find || -s $output_dir/find ]]; then
     compose_assertion_failed 'runtime forbidden file present'; return 1
   fi
-  # Docker can itself return 1 without starting grep. Require the in-container
-  # shell receipt as well as a no-match result and completely empty diagnostics.
-  local rc=0
-  if docker exec "$container" sh -c 'grep -aR -l -- "$1" /app; rc=$?; printf "COMPOSE_GREP_STATUS=%s\n" "$rc"; exit "$rc"' sh "$sentinel" > "$output_dir/scan" 2> "$output_dir/scan.stderr"; then rc=0; else rc=$?; fi
-  # Do not use ! to capture status: it inverts Docker's actual result.
-  if [[ $rc != 1 || ! -f $output_dir/scan || ! -f $output_dir/scan.stderr || -s $output_dir/scan.stderr ]]; then
-    compose_assertion_failed 'runtime sentinel search did not prove absence'; return 1
-  fi
-  if ! printf 'COMPOSE_GREP_STATUS=1\n' | cmp -s - "$output_dir/scan"; then
-    compose_assertion_failed 'runtime sentinel receipt missing or contaminated'; return 1
-  fi
+  compose_verify_link_coverage "$output_dir" docker exec -i "$container" node --input-type=module - /app < "$compose_link_program" || return 1
+  compose_verify_physical_scan "$output_dir" docker exec "$container" sh -c "$compose_grep_program" sh "$sentinel" /app || return 1
   printf 'COMPOSE_RUNTIME_NONROOT_UID=%s\n' "$uid"
   echo COMPOSE_RUNTIME_FILE_AND_MARKER_SCANS_OK
 }
