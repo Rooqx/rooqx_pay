@@ -13,6 +13,68 @@ const schema="privacy_test",journalSchema="privacy_journal",installationId="synt
 let h:PostgresHarness,db:RepairDb,journalDb:RepairDb,cleanupDb:RepairDb,operatorDb:RepairDb;
 const pools:Pool[]=[];
 let projectId:string;
+type PrivacyFixture={
+  owner:PostgresHarness["client"];schema:string;projectId:string;
+  db:RepairDb;journalDb:RepairDb;cleanupDb:RepairDb;operatorDb:RepairDb;
+};
+
+/** Same restricted operator grants for the shared and independently installed fixtures. */
+async function grantPrivacyOperator(owner:PostgresHarness["client"],targetSchema:string) {
+  await owner.query(`GRANT USAGE ON SCHEMA ${targetSchema} TO privacy_operator;
+    GRANT SELECT,UPDATE(mutex,ready,readiness_nonce) ON privacy_scopes TO privacy_operator;
+    GRANT SELECT,UPDATE(contact_ciphertext,scrubbed_at) ON customers TO privacy_operator;
+    GRANT SELECT ON payments TO privacy_operator;
+    GRANT SELECT,INSERT,UPDATE(outcome,export_facts) ON privacy_requests TO privacy_operator;
+    GRANT SELECT,INSERT,UPDATE(released_at,released_by) ON privacy_holds TO privacy_operator;
+    GRANT INSERT ON privacy_corrections TO privacy_operator;`);
+}
+
+/** Use the container's real clock for operational capabilities, not historic billing periods. */
+async function futureOperationalExpiry(owner:PostgresHarness["client"]):Promise<Date> {
+  return (await owner.query<{expires_at:Date}>("SELECT clock_timestamp()+interval '1 day' AS expires_at")).rows[0]!.expires_at;
+}
+
+/** One project per installed schema: isolate cleanup candidates and the independent journal
+ * without draining shared rows, changing their holds, or relaxing the scheduler limit. */
+async function withIsolatedPrivacy(run:(fixture:PrivacyFixture)=>Promise<void>):Promise<void> {
+  const suffix=id().replaceAll("-","");
+  const targetSchema="privacy_i_"+suffix,targetJournal="journal_i_"+suffix;
+  await install(h,targetSchema);
+  const owner=await h.connect();
+  const ownPools:Pool[]=[],ownClients:RepairDb[]=[];
+  const journalUrl=new URL(h.databaseUrl);journalUrl.pathname="/owner_journal";
+  try {
+    await owner.query(`SET search_path TO ${targetSchema}`);
+    const targetProject=(await owner.query<{id:string}>("SELECT id FROM projects")).rows[0]!.id;
+    await owner.query("INSERT INTO privacy_scopes(project_id,environment,installation_id) VALUES($1,'test',$2),($1,'live',$2)",[targetProject,installationId]);
+    const journalOwner=new Pool({connectionString:journalUrl.toString(),max:1});
+    try {
+      await journalOwner.query(`CREATE SCHEMA ${targetJournal}; SET search_path TO ${targetJournal}`);
+      await journalOwner.query(readFileSync(new URL("../../src/infra/database/migrations/privacy-journal.sql",import.meta.url),"utf8"));
+      await journalOwner.query("INSERT INTO privacy_journal_scopes VALUES($1,$2,'test'),($1,$2,'live')",[installationId,targetProject]);
+      await journalOwner.query(`GRANT USAGE ON SCHEMA ${targetJournal} TO privacy_journal_writer;
+        GRANT SELECT ON privacy_journal_scopes TO privacy_journal_writer;
+        GRANT SELECT,INSERT ON privacy_suppressions TO privacy_journal_writer;`);
+    } finally {await journalOwner.end();}
+    await grantPrivacyOperator(owner,targetSchema);
+    function client(s:string,role:string,url=h.databaseUrl) {
+      const pool=new Pool({connectionString:url,max:4,options:`-c role=${role}`});ownPools.push(pool);
+      const c=createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",schema:s,database:pool}));
+      ownClients.push(c);return c;
+    }
+    await run({owner,schema:targetSchema,projectId:targetProject,db:client(targetSchema,roles.runtime),
+      journalDb:client(targetJournal,"privacy_journal_writer",journalUrl.toString()),
+      cleanupDb:client(targetSchema,roles.cleanup),operatorDb:client(targetSchema,"privacy_operator")});
+  } finally {
+    // The independent schema remains in the disposable container; all owned sessions
+    // are awaited before the outer harness stops it, even after a failed assertion.
+    const clients=await Promise.allSettled(ownClients.map(c=>c.close()));
+    const closedPools=await Promise.allSettled(ownPools.map(pool=>pool.end()));
+    const session=await Promise.allSettled([h.close(owner)]);
+    const errors=[...clients,...closedPools,...session].flatMap(r=>r.status==="rejected"?[r.reason]:[]);
+    if(errors.length)throw new AggregateError(errors,"isolated privacy fixture cleanup failed");
+  }
+}
 beforeAll(async()=>{
   h=await startPostgres();await provision(h);await install(h,schema);
   projectId=(await h.client.query<{id:string}>(`SELECT id FROM ${schema}.projects`)).rows[0]!.id;
@@ -30,14 +92,8 @@ beforeAll(async()=>{
     GRANT SELECT ON privacy_journal_scopes TO privacy_journal_writer;
     GRANT SELECT,INSERT ON privacy_suppressions TO privacy_journal_writer;`);
   await journalOwner.end();
-  await h.client.query(`CREATE ROLE privacy_operator NOLOGIN;
-    GRANT USAGE ON SCHEMA ${schema} TO privacy_operator;
-    GRANT SELECT,UPDATE(mutex,ready,readiness_nonce) ON privacy_scopes TO privacy_operator;
-    GRANT SELECT,UPDATE(contact_ciphertext,scrubbed_at) ON customers TO privacy_operator;
-    GRANT SELECT ON payments TO privacy_operator;
-    GRANT SELECT,INSERT,UPDATE(outcome,export_facts) ON privacy_requests TO privacy_operator;
-    GRANT SELECT,INSERT,UPDATE(released_at,released_by) ON privacy_holds TO privacy_operator;
-    GRANT INSERT ON privacy_corrections TO privacy_operator;`);
+  await h.client.query("CREATE ROLE privacy_operator NOLOGIN");
+  await grantPrivacyOperator(h.client,schema);
   function client(s:string,role:string,url=h.databaseUrl) {
     const pool=new Pool({connectionString:url,max:4,options:`-c role=${role}`});pools.push(pool);
     return createDatabaseClientFromConfig<DatabaseSchema>(parseConfig({environment:"test",deployment:"local",schema:s,database:pool}));
@@ -149,7 +205,7 @@ test("installed cleanup denies legacy, direct mutation, forged scope and stale g
 import { installedPrivacy } from "../../src/orchestration/privacy/installed";
 import { financialGraph,insertGraph } from "./owner-integration-fixtures";
 test("trusted installed rights restore imports current holds before opening readiness and preserves history",async()=>{
-  const graph=financialGraph(projectId);await insertGraph(h.client,schema,graph);
+  const graph=financialGraph(projectId,"test",await futureOperationalExpiry(h.client));await insertGraph(h.client,schema,graph);
   const s={installationId,projectId,environment:"test" as const,customerId:graph.customer};
   const actor={...s,requesterId:id(),operatorId:id(),permissions:["access","correct","erase","hold","release"] as const};
   const metadata=()=>({id:id(),jurisdiction:"NG",dueAt:new Date(Date.now()+86400000),reviewerId:id(),copyRefs:[id()],recipientRefs:[id()],exceptionRefs:[id()]});
@@ -229,17 +285,19 @@ function barrier() {
   const released=new Promise<void>(r=>{release=r;});
   return {entered,release,wait:async()=>{enter();await released;}};
 }
-async function rightsScenario(environment:"test"|"live"="test",pause:()=>Promise<void>=async()=>{}) {
-  const g=financialGraph(projectId,environment);await insertGraph(h.client,schema,g);
-  const subject={installationId,projectId,environment,customerId:g.customer};
+async function rightsScenario(environment:"test"|"live"="test",pause:()=>Promise<void>=async()=>{},
+  fixture:PrivacyFixture={owner:h.client,schema,projectId,db,journalDb,cleanupDb,operatorDb}) {
+  const expiresAt=await futureOperationalExpiry(fixture.owner);
+  const g=financialGraph(fixture.projectId,environment,expiresAt);await insertGraph(fixture.owner,fixture.schema,g);
+  const subject={installationId,projectId:fixture.projectId,environment,customerId:g.customer};
   const actor={...subject,requesterId:id(),operatorId:id(),permissions:["access","correct","erase","hold","release"] as RightsAction[]};
   const received:Array<{subject:typeof subject;facts:readonly PaymentFact[]}>=[];
-  const deps={installationId,worker:cleanupDb,operator:operatorDb,journal:journalDb,
+  const deps={installationId,worker:fixture.cleanupDb,operator:fixture.operatorDb,journal:fixture.journalDb,
     verify:async()=>{await pause();return actor;},
     deliver:async(s:typeof subject,_id:string,facts:readonly PaymentFact[])=>{received.push({subject:s,facts});}};
-  const privacy=installedPrivacy(db,subject,deps);
+  const privacy=installedPrivacy(fixture.db,subject,deps);
   const nonce=await privacy.restore(async()=>{},restoreSignal());
-  return {subject,actor,deps,privacy,nonce,received};
+  return {subject,actor,deps,privacy,nonce,received,graph:g,expiresAt};
 }
 const requestRow=async(r:string)=>(await h.client.query("SELECT outcome,export_facts FROM privacy_requests WHERE id=$1",[r])).rows[0];
 const persistentReady=async(environment="test")=>(await h.client.query("SELECT ready FROM privacy_scopes WHERE environment=$1",[environment])).rows[0]!.ready;
@@ -315,12 +373,27 @@ test("O2: a committed read cannot dispatch after restore; exact retry remains pe
     expect(s.received).toHaveLength(1);expect(await requestRow(r.id)).toMatchObject({outcome:"handed_off",export_facts:null});
   } finally {b.release();await operator.close();await pool.end();}
 });
-test("O3: stale replicas and direct workers cannot reuse old sweep lease across an epoch",async()=>{
-  const s=await rightsScenario(),scope={projectId,environment:"test" as const};
+/** Owner-side observations never grant cleanup authority. Check every due row and stable IDs. */
+async function dueRows(fixture:PrivacyFixture) {
+  return (await fixture.owner.query<{environment:string;kind:string;id:string}>(`SELECT s.environment,d.kind,d.id FROM privacy_scopes s
+    CROSS JOIN LATERAL privacy_due(s.project_id,s.environment,s.network_window_ms) d
+    WHERE s.project_id=$1 ORDER BY s.environment,d.due_at,d.kind,d.id`,[fixture.projectId])).rows;
+}
+async function operationalRows(fixture:PrivacyFixture) {
+  return (await fixture.owner.query<{kind:string;id:string;expires_at:Date}>(`SELECT 'capability' AS kind,id,expires_at FROM checkout_tokens WHERE project_id=$1 AND environment='test'
+    UNION ALL SELECT 'session',id,expires_at FROM admin_sessions WHERE project_id=$1 AND environment='test' ORDER BY kind,id`,[fixture.projectId])).rows;
+}
+test("O3: stale replicas and direct workers cannot reuse old sweep lease across an epoch",async()=>withIsolatedPrivacy(async fixture=>{
+  const {owner,db,projectId,schema}=fixture;
+  const s=await rightsScenario("test",async()=>{},fixture),scope={projectId,environment:"test" as const};
   const lease=(await acquireLease(db,scope,"repair:sweep"))!;
   const diagnostic=id();
-  await h.client.query("INSERT INTO privacy_diagnostics VALUES($1,$2,'test',now()-interval '2 days',now()-interval '1 day',$3,$4)",
+  await owner.query("INSERT INTO privacy_diagnostics VALUES($1,$2,'test',now()-interval '2 days',now()-interval '1 day',$3,$4)",
     [diagnostic,projectId,id(),Buffer.from("synthetic")]);
+  const originalDue=await dueRows(fixture);
+  expect(originalDue).toEqual([{environment:"test",kind:"diagnostic",id:diagnostic}]);
+  const protectedRows=await operationalRows(fixture);
+  expect(protectedRows.map(r=>r.expires_at)).toEqual([s.expiresAt,s.expiresAt]);
   const worker=await h.connect(),lock=await h.connect();
   const work=(job:typeof lease)=>({...scope,job,limit:1,signal:restoreSignal(),deadline:Date.now()+10000,commit:async()=>{throw Error("unused");}});
   try {
@@ -330,7 +403,7 @@ test("O3: stale replicas and direct workers cannot reuse old sweep lease across 
     await lock.query(`SELECT 1 FROM ${schema}.job_leases WHERE id=$1 FOR UPDATE`,[lease.id]);
     const pending=s.privacy.cleanup.work(work(lease));
     for(let i=0;i<100;i++){
-      const waiting=await h.client.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%privacy_cleanup_one%'");
+      const waiting=await owner.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%privacy_cleanup_one%'");
       if(waiting.rowCount) break;
       if(i===99) throw Error("cleanup did not reach lease lock");
       await new Promise(r=>setTimeout(r,10));
@@ -339,31 +412,99 @@ test("O3: stale replicas and direct workers cannot reuse old sweep lease across 
     const nonce=await peer.restore(async()=>{},restoreSignal());
     await lock.query("COMMIT");
     expect((await pending).healed).toBe(0);
+    expect(await dueRows(fixture)).toEqual(originalDue);
     const direct=(n:string)=>worker.query(`SELECT ${schema}.privacy_cleanup_one($1,'test',$2,$3,$4,$5,$6)`,
       [projectId,installationId,lease.id,lease.owner,lease.generation,n]);
     await expect(direct(s.nonce)).rejects.toMatchObject({code:"42501"});
     await expect(direct(nonce)).rejects.toMatchObject({code:"42501"});
     // Even an unchanged generation write and a future admission timestamp cannot restamp it.
-    await h.client.query("UPDATE job_leases SET generation=generation,started_at=clock_timestamp()+interval '1 minute' WHERE id=$1",[lease.id]);
+    await owner.query("UPDATE job_leases SET generation=generation,started_at=clock_timestamp()+interval '1 minute' WHERE id=$1",[lease.id]);
     await expect(direct(nonce)).rejects.toMatchObject({code:"42501"});
-    expect((await h.client.query("SELECT sweep_epoch FROM privacy_scopes WHERE environment='test'")).rows[0]!.sweep_epoch).toBe(s.nonce);
+    expect((await owner.query("SELECT sweep_epoch FROM privacy_scopes WHERE environment='test'")).rows[0]!.sweep_epoch).toBe(s.nonce);
     await expect(worker.query(`UPDATE ${schema}.privacy_scopes SET sweep_epoch=$1`,[nonce])).rejects.toMatchObject({code:"42501"});
     expect((await peer.cleanup.work(work(lease))).healed).toBe(0);
     expect((await s.privacy.cleanup.work(work(lease))).healed).toBe(0);
-    expect((await h.client.query("SELECT id FROM privacy_diagnostics WHERE id=$1",[diagnostic])).rowCount).toBe(1);
+    expect(await dueRows(fixture)).toEqual(originalDue);
+    expect((await owner.query("SELECT id FROM privacy_diagnostics WHERE id=$1",[diagnostic])).rowCount).toBe(1);
     // Restore the artificial timestamp before testing the scheduler's real admission gap.
-    await h.client.query("UPDATE job_leases SET started_at=clock_timestamp()-interval '1 second' WHERE id=$1",[lease.id]);
+    await owner.query("UPDATE job_leases SET started_at=clock_timestamp()-interval '1 second' WHERE id=$1",[lease.id]);
     expect(await releaseLease(db,lease)).toBe(true);
     const fresh=await acquireLease(db,scope,"repair:sweep");
     if(!fresh) throw Error("fresh sweep admission missing");
     try {
       expect((await peer.cleanup.work({...work(fresh),environment:"live"})).healed).toBe(0);
       await expect(peer.cleanup.backlog({...scope,environment:"live"},restoreSignal())).rejects.toThrow();
+      expect(await dueRows(fixture)).toEqual(originalDue);
       expect((await peer.cleanup.work(work(fresh))).healed).toBe(1);
-      expect((await h.client.query("SELECT id FROM privacy_diagnostics WHERE id=$1",[diagnostic])).rowCount).toBe(0);
+      expect((await owner.query("SELECT id FROM privacy_diagnostics WHERE id=$1",[diagnostic])).rowCount).toBe(0);
+      expect(await dueRows(fixture)).toEqual([]);
+      expect(await operationalRows(fixture)).toEqual(protectedRows);
+      console.info("G30_O3 "+JSON.stringify({projectId,diagnostic,originalDue,protectedRows,freshRemoved:diagnostic}));
     }finally{await releaseLease(db,fresh);}
   }finally{await lock.query("ROLLBACK");await h.close(lock);await h.close(worker);await releaseLease(db,lease);}
-});
+}));
+// Earlier eligible backlog and equal deadlines are deliberate, not artifacts of the wall clock.
+test.each(["earlier","equal"] as const)("O3 ordering: %s due rows change exactly one record per authorized admission",async mode=>withIsolatedPrivacy(async fixture=>{
+  const {owner,db,projectId}=fixture,scope={projectId,environment:"test" as const};
+  const s=await rightsScenario("test",async()=>{},fixture);
+  const ops=await operationalRows(fixture);
+  expect(ops).toHaveLength(2);
+  expect(ops.map(r=>r.expires_at)).toEqual([s.expiresAt,s.expiresAt]);
+  expect((await owner.query("SELECT expires_at FROM checkout_sessions WHERE id=$1",[s.graph.session])).rows).toEqual([{expires_at:s.expiresAt}]);
+  // The operational override does not move the historical paid period.
+  expect((await owner.query("SELECT period_start,period_end FROM billing_occurrences WHERE id=$1",[s.graph.occurrence])).rows)
+    .toEqual([{period_start:new Date("2026-01-01T00:00:00Z"),period_end:new Date("2027-01-01T00:00:00Z")}]);
+  expect(await dueRows(fixture)).toEqual([]);
+  const capability=ops[0]!.id,session=ops[1]!.id;
+  const earlier=(await owner.query<{anchor:Date}>("SELECT clock_timestamp()-interval '2 days' AS anchor")).rows[0]!.anchor,diagnosticAt=new Date(earlier.getTime()+(mode==="earlier"?86400000:0));
+  const sessionAt=new Date(earlier.getTime()+(mode==="earlier"?1000:0));
+  await owner.query("UPDATE checkout_tokens SET expires_at=$2 WHERE id=$1",[capability,earlier]);
+  await owner.query("UPDATE admin_sessions SET expires_at=$2 WHERE id=$1",[session,sessionAt]);
+  const sorted=[id(),id()].sort(),diagnostic=sorted[0]!,tied=sorted[1]!;
+  const held=id(),backoff=id(),live=id();
+  const old=new Date(earlier.getTime()-86400000);
+  for(const [record,environment,due] of [[diagnostic,"test",diagnosticAt],[tied,"test",diagnosticAt],[held,"test",old],[backoff,"test",old],[live,"live",old]] as const) {
+    await owner.query("INSERT INTO privacy_diagnostics VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [record,projectId,environment,new Date(due.getTime()-86400000),due,id(),Buffer.from("synthetic")]);
+  }
+  await owner.query("INSERT INTO privacy_holds(id,project_id,environment,record_kind,record_id,owner_id,reason_ref,review_at) VALUES($1,$2,'test','diagnostic',$3,$4,$5,$6)",
+    [id(),projectId,held,id(),id(),s.expiresAt]);
+  await owner.query("INSERT INTO privacy_retries(project_id,environment,record_kind,record_id,next_at,failures) VALUES($1,'test','diagnostic',$2,$3,1)",
+    [projectId,backoff,s.expiresAt]);
+  const actual=async()=>(await owner.query<{kind:string;id:string;environment:string}>(`SELECT 'capability' AS kind,id,environment FROM checkout_tokens WHERE project_id=$1
+    UNION ALL SELECT 'session',id,environment FROM admin_sessions WHERE project_id=$1
+    UNION ALL SELECT 'diagnostic',id,environment FROM privacy_diagnostics WHERE project_id=$1 ORDER BY kind,id,environment`,[projectId])).rows;
+  const financial=async()=>(await owner.query(`SELECT
+    (SELECT count(*)::int FROM payments WHERE project_id=$1) AS payments,
+    (SELECT count(*)::int FROM purchase_receipts WHERE project_id=$1) AS receipts,
+    (SELECT count(*)::int FROM entitlement_grants WHERE project_id=$1) AS grants,
+    (SELECT count(*)::int FROM refunds WHERE project_id=$1) AS refunds`,[projectId])).rows[0];
+  const retainedFinance=await financial();
+  const before=await actual();
+  expect(before).toHaveLength(7);
+  const expectedOrder=mode==="earlier"?[capability,session,diagnostic,tied]:[capability,diagnostic,tied,session];
+  const lease=await acquireLease(db,scope,"repair:sweep");
+  if(!lease)throw Error("isolated ordering sweep admission missing");
+  try {
+    let remaining=before;
+    for(const record of expectedOrder) {
+      const result=await s.privacy.cleanup.work({...scope,job:lease,limit:1,signal:restoreSignal(),deadline:Date.now()+10000,commit:async()=>{throw Error("unused");}});
+      expect(result).toMatchObject({processed:1,healed:1,skipped:0,error:null});
+      expect(remaining.filter(r=>r.id===record)).toHaveLength(1);
+      const expected=remaining.filter(r=>r.id!==record);
+      const after=await actual();
+      expect(after).toEqual(expected);
+      expect(await financial()).toEqual(retainedFinance);
+      console.info("G30_ORDER "+JSON.stringify({mode,projectId,removed:remaining.find(r=>r.id===record),before:remaining,after,earlier,sessionAt,diagnosticAt,held,backoff,live,retainedFinance}));
+      remaining=after;
+    }
+    expect(remaining.map(r=>r.id).sort()).toEqual([held,backoff,live].sort());
+    expect((await owner.query("SELECT record_id FROM privacy_holds WHERE record_id=$1 AND released_at IS NULL",[held])).rowCount).toBe(1);
+    expect((await owner.query("SELECT record_id FROM privacy_retries WHERE record_id=$1 AND next_at>clock_timestamp()",[backoff])).rowCount).toBe(1);
+    expect((await s.privacy.cleanup.work({...scope,job:lease,limit:1,signal:restoreSignal(),deadline:Date.now()+10000,commit:async()=>{throw Error("unused");}})).healed).toBe(0);
+    expect(await actual()).toEqual(remaining);
+  } finally {await releaseLease(db,lease);}
+}));
 test("O4: pending and invalid activation never open readiness; competing restore preserves successor",async()=>{
   const s=await rightsScenario(),invalid=installedPrivacy(db,s.subject,{...s.deps,worker:operatorDb});
   await expect(invalid.activate(s.nonce)).rejects.toThrow();
